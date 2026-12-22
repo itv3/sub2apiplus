@@ -388,7 +388,18 @@ def parse_scanner_check_output(stdout: str, stderr: str, exit_code: int) -> dict
             {item["scan_candidate_id"]: item for item in parsed[key]}.values(),
             key=lambda item: item["scan_candidate_id"],
         )
-    if exit_code == 0:
+    positive = len(re.findall(
+        r"^✅ 当前发送面通过：bootstrap=\d+，受审补录=\d+，受审移除=\d+，1A 基础设施=\d+$", stdout, re.M,
+    ))
+    findings = any(parsed[key] for key in (
+        "unclassified", "classification_problems", "added", "changed", "removed", "metadata_changes",
+    ))
+    if (exit_code == 0 and (positive != 1 or findings or "扫描失败：" in f"{stdout}\n{stderr}")) or (
+        exit_code != 0 and positive
+    ):
+        parsed["outcome"] = "error"
+        parsed["error"] = "扫描缺少唯一的成功记录，或记录与退出码／发现矛盾"
+    elif exit_code == 0:
         parsed["outcome"] = "passed"
     elif parsed["unclassified"] or parsed["classification_problems"]:
         parsed["outcome"] = "scan_failed"
@@ -455,7 +466,12 @@ def scanner_coverage(upstream_scan: dict[str, Any] | None, candidate_merge: dict
         {**merged[identifier], "missing_classification": identifier in missing_classification}
         for identifier in sorted(merged)
     ]
-    if upstream_scan["outcome"] == "error":
+    first_scan = upstream_scan.get("before_temporary_classification") or {}
+    classification_problems = {
+        (item["scan_candidate_id"], item["line"]): item
+        for item in [*first_scan.get("classification_problems", []), *upstream_scan["classification_problems"]]
+    }
+    if upstream_scan["outcome"] == "error" or classification_problems:
         status = "failed"
     elif unregistered:
         status = "blocked"
@@ -474,7 +490,7 @@ def scanner_coverage(upstream_scan: dict[str, Any] | None, candidate_merge: dict
         "unregistered_added_sinks": unregistered,
         "unclassified_sinks": upstream_scan["unclassified"],
         "temporarily_classified": upstream_scan.get("temporarily_classified", []),
-        "classification_problems": upstream_scan["classification_problems"],
+        "classification_problems": [classification_problems[key] for key in sorted(classification_problems)],
         "changed_sinks": upstream_scan["changed"],
         "metadata_changes": upstream_scan.get("metadata_changes", []),
         "removed_sinks": upstream_scan["removed"],
@@ -482,6 +498,8 @@ def scanner_coverage(upstream_scan: dict[str, Any] | None, candidate_merge: dict
         "unresolved_conflict_count": upstream_scan.get("unresolved_conflict_count", 0),
         "candidate_merge": candidate_merge,
     }
+    if "before_temporary_classification" in upstream_scan:
+        report["before_temporary_classification"] = upstream_scan["before_temporary_classification"]
     if unregistered:
         report["registration_hint"] = REGISTRATION_HINT
     if upstream_scan["outcome"] == "error":
@@ -491,7 +509,55 @@ def scanner_coverage(upstream_scan: dict[str, Any] | None, candidate_merge: dict
             detail = f"退出码 {exit_code}" if isinstance(exit_code, int) else "未能执行"
             error = f"{GO_MOD_TIDY_FAILED_HINT}（go mod tidy {detail}）。扫描器输出：{error}"
         report["error"] = error
+    elif classification_problems:
+        report["error"] = "发送点分类不完整，详见 classification_problems"
     return report
+
+
+def trial_scanner_coverage(
+    upstream_report: dict[str, Any],
+    trial_binding: dict[str, str] | None,
+    trial_scan: dict[str, Any] | None,
+    trial_error: str | None,
+    *,
+    candidate_merge: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """定型树决定待登记项；原始试扫描异常、候选不完整或元数据漂移仍阻断。"""
+
+    candidate = candidate_merge if candidate_merge is not None else upstream_report["candidate_merge"]
+    if trial_binding is None or trial_scan is None:
+        return {
+            "status": "failed",
+            "method": "双父定型树全量复扫",
+            "error": trial_error or "没有定型树复扫证据",
+            "upstream_diagnostic": upstream_report,
+            "candidate_merge": candidate,
+        }
+    coverage = scanner_coverage(trial_scan, candidate)
+    coverage.update({
+        "method": "双父定型树全量复扫（不补临时分类，不改依赖文件）",
+        "trial": trial_binding,
+        "upstream_diagnostic": upstream_report,
+    })
+    errors: list[str] = [trial_error] if trial_error is not None else []
+    if upstream_report["status"] == "failed":
+        errors.append("默认试扫描未得出结论，见 upstream_diagnostic")
+    if trial_scan["classification_problems"]:
+        errors.append("定型树分类结果不完整")
+    if trial_scan["metadata_changes"]:
+        errors.append("定型树扫描元数据漂移（含范围、构建矩阵或类型检查回退）")
+    if trial_scan["changed"]:
+        errors.append("定型树已有发送点或合同发生未承接的变化")
+    if trial_scan["removed"]:
+        errors.append("定型树移除了已有发送点，未见扫描器认可的承接")
+    if errors:
+        coverage["status"] = "failed"
+        if coverage.get("error"):
+            errors.append(coverage["error"])
+        coverage["error"] = "；".join(errors)
+    if coverage["status"] != "passed" and not coverage.get("error"):
+        coverage["error"] = "定型树仍有未闭合的发送点或分类"
+    return coverage
 
 
 def conflict_closure(conflict_paths: list[str], upstream_changed_path_count: int) -> dict[str, Any]:

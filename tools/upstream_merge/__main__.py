@@ -126,6 +126,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_repository(preflight)
     preflight.add_argument("--request", required=True, type=_absolute)
+    preflight.add_argument("--trial-commit", help="以本轮双父定型提交的完整复扫判定保留的发送点；要求完整提交号")
     preflight.add_argument(
         "--output",
         type=_absolute,
@@ -639,7 +640,9 @@ def execute(arguments: argparse.Namespace) -> dict[str, Any]:
             "identity_sha256": plan.identity,
         }
     if command == "preflight":
-        report = run_preflight(arguments.request, arguments.repository, arguments.output)
+        report = run_preflight(
+            arguments.request, arguments.repository, arguments.output, trial_commit=arguments.trial_commit,
+        )
         summary: dict[str, Any] = {
             "result": report["result"],
             "plan_id": report["plan_id"],

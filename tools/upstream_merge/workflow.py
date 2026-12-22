@@ -75,6 +75,7 @@ from .preflight_report import (
     load_request_template,
     parse_scanner_check_output,
     scanner_coverage,
+    trial_scanner_coverage,
     template_validity,
     tool_bundle_disturbance,
 )
@@ -88,6 +89,7 @@ from .gitops import (
     executable_identity,
     git_output,
     merge_base,
+    protected_objects,
     remote_url,
     rev_parse,
     route_snapshot,
@@ -97,6 +99,7 @@ from .gitops import (
     run_process_to,
     status_paths,
     tag_commit,
+    tool_bundle,
     unmerged_entries,
     validate_protected_objects,
     validate_tool_bundle,
@@ -932,6 +935,56 @@ def _preflight_go_mod_tidy(scan_tree: Path, env: dict[str, str]) -> dict[str, An
     return result
 
 
+def _preflight_scanner_check(scan_tree: Path, env: dict[str, str]) -> dict[str, Any]:
+    completed = run_process(
+        ("make", "--no-print-directory", "egress-scanner-check"),
+        cwd=scan_tree,
+        check=False,
+        env=env,
+    )
+    return parse_scanner_check_output(completed.stdout, completed.stderr, completed.returncode)
+
+
+def _preflight_trial_sink_scan(
+    root: Path,
+    fork_head: str,
+    upstream_commit: str,
+    trial_commit: str,
+    protected_paths: list[str],
+    temporary_root: Path,
+    env: dict[str, str],
+) -> tuple[dict[str, str], dict[str, Any]]:
+    """仅检查本次双父提交的原始字节，不整理依赖文件，也不临时补分类。"""
+
+    commit = expect_git_object(trial_commit, "预检定型提交")
+    if git_output(root, "cat-file", "-t", commit) != "commit":
+        raise UpstreamMergeError("预检定型对象必须是提交，不接受裸树或 tag")
+    # 读取提交原文而不是 rev-list，避免把 shallow 边界上的父对象截断。
+    headers = git_output(root, "cat-file", "commit", commit).split("\n\n", 1)[0]
+    parents = [line.removeprefix("parent ") for line in headers.splitlines() if line.startswith("parent ")]
+    if parents != [fork_head, upstream_commit]:
+        raise UpstreamMergeError("预检定型提交的两个父提交必须依次为本轮 fork HEAD 和固定上游提交")
+    tree = commit_tree(root, commit)
+    validate_protected_objects(root, tree, protected_objects(root, fork_head, protected_paths))
+    # 用固定提交的检出构造闭集，不让主工作区的本地修改参与比较。
+    fork_tree = temporary_root / "trial-sink-fork"
+    scan_tree = temporary_root / "trial-sink-scan"
+    run_git(root, "worktree", "add", "--detach", str(fork_tree), fork_head)
+    try:
+        assert_clean(fork_tree, "预检 fork 基点")
+        run_git(root, "worktree", "add", "--detach", str(scan_tree), commit)
+        assert_clean(scan_tree, "预检定型树")
+        validate_tool_bundle(scan_tree, tool_bundle(fork_tree))
+        parsed = _preflight_scanner_check(scan_tree, env)
+        assert_clean(scan_tree, "复扫后的预检定型树")
+        if rev_parse(scan_tree, "HEAD^{commit}") != commit:
+            raise UpstreamMergeError("复扫后的定型提交已变化")
+        return {"commit": commit, "tree": tree}, parsed
+    finally:
+        run_git(root, "worktree", "remove", "--force", str(scan_tree), check=False)
+        run_git(root, "worktree", "remove", "--force", str(fork_tree), check=False)
+
+
 def _preflight_upstream_sink_scan(
     root: Path,
     fork_head: str,
@@ -981,23 +1034,16 @@ def _preflight_upstream_sink_scan(
         # 结果带回报告（上游新增依赖不在本机模块缓存时会失败，由 scanner_coverage 给出提示）。
         go_mod_tidy = _preflight_go_mod_tidy(scan_tree, env)
 
-        def check() -> dict[str, Any]:
-            completed = run_process(
-                ("make", "--no-print-directory", "egress-scanner-check"),
-                cwd=scan_tree,
-                check=False,
-                env=env,
-            )
-            return parse_scanner_check_output(completed.stdout, completed.stderr, completed.returncode)
-
-        parsed = check()
+        parsed = _preflight_scanner_check(scan_tree, env)
         unclassified = parsed["unclassified"]
         if parsed["outcome"] == "scan_failed" and unclassified and (scan_tree / SCANNER_SOURCE_RELATIVE).is_dir():
             # 第一轮因缺分类规则在基线比较前失败：临时补分类后第二轮一次列全"[新增]"，
             # 缺分类规则的名单保留第一轮的结果。
             _write_scan_only_rules(scan_tree, [item["scan_candidate_id"] for item in unclassified])
-            parsed = check()
+            first_scan = parsed
+            parsed = _preflight_scanner_check(scan_tree, env)
             parsed["unclassified"] = unclassified
+            parsed["before_temporary_classification"] = first_scan
             parsed["temporarily_classified"] = [item["scan_candidate_id"] for item in unclassified]
         parsed["unresolved_conflict_count"] = len(stages)
         parsed["go_mod_tidy"] = go_mod_tidy
@@ -1220,10 +1266,62 @@ def scan_candidate_secrets(
     }
 
 
+def _preflight_snapshot_records(
+    snapshot: dict[str, Any] | None, commit: str, tree: str,
+) -> dict[str, dict[str, Any]]:
+    if snapshot is None or snapshot.get("source_commit") != commit or snapshot.get("source_tree") != tree:
+        raise UpstreamMergeError("发送面快照未绑定指定提交与树")
+    sinks = snapshot.get("sinks")
+    count = snapshot.get("sink_count")
+    if not isinstance(sinks, list) or not sinks or type(count) is not int or count != len(sinks):
+        raise UpstreamMergeError("发送面快照缺少完整候选列表")
+    if snapshot.get("syntax_fallback_files", []) != []:
+        raise UpstreamMergeError("发送面快照出现类型检查回退")
+    expect_string(snapshot.get("scan_pattern"), "发送面扫描范围")
+    contexts = snapshot.get("build_contexts")
+    if not isinstance(contexts, list) or not contexts or not all(isinstance(item, str) and item for item in contexts):
+        raise UpstreamMergeError("发送面快照缺少构建矩阵")
+    result: dict[str, dict[str, Any]] = {}
+    for item in sinks:
+        record = expect_object(item, "发送面记录")
+        identity = expect_string(record.get("scan_candidate_id"), "发送点 ID")
+        if identity in result:
+            raise UpstreamMergeError("发送面快照有重复 ID：" + identity)
+        result[identity] = {key: value for key, value in record.items() if key != "line"}
+    return result
+
+
+def _verify_trial_sink_snapshots(
+    root: Path,
+    fork_head: str,
+    trial: dict[str, str],
+    fork_snapshot: dict[str, Any] | None,
+    trial_snapshot: dict[str, Any] | None,
+) -> str | None:
+    """比较两棵固定树，防止已登记的发送点整组缺失却被当成合并前状态。"""
+
+    try:
+        before = _preflight_snapshot_records(fork_snapshot, fork_head, commit_tree(root, fork_head))
+        after = _preflight_snapshot_records(trial_snapshot, trial["commit"], trial["tree"])
+        assert fork_snapshot is not None and trial_snapshot is not None
+        if any(fork_snapshot.get(key) != trial_snapshot.get(key) for key in ("scan_pattern", "build_contexts")):
+            raise UpstreamMergeError("两棵树的扫描范围或构建矩阵不一致")
+        removed = sorted(before.keys() - after.keys())
+        changed = sorted(identity for identity in before.keys() & after.keys() if before[identity] != after[identity])
+        if removed or changed:
+            return ("定型树改变了 fork 当前发送面，须处置后再预检：消失=" + "、".join(removed)
+                    + "；变更=" + "、".join(changed))
+    except (OSError, UpstreamMergeError) as error:
+        return "定型树发送面快照核对失败：" + str(error)
+    return None
+
+
 def run_preflight(
     request_path: Path,
     repository_root: Path,
     output_path: Path | None = None,
+    *,
+    trial_commit: str | None = None,
 ) -> dict[str, Any]:
     """在创建正式 U-0 计划前执行离线合并预检。
 
@@ -1301,6 +1399,9 @@ def run_preflight(
     conflict_paths: list[str] = []
     merge_exit_code: int | None = None
     upstream_scan: dict[str, Any] | None = None
+    trial_binding: dict[str, str] | None = None
+    trial_scan: dict[str, Any] | None = None
+    trial_error: str | None = None
     secret_scan: dict[str, Any] = {}
     try:
         try:
@@ -1309,6 +1410,14 @@ def run_preflight(
             )
         except (OSError, UpstreamMergeError) as error:
             checks.append({"id": "upstream-sink-scan", "status": "failed", "error": str(error)})
+        if trial_commit is not None:
+            try:
+                trial_binding, trial_scan = _preflight_trial_sink_scan(
+                    root, fork_head, upstream["commit"], trial_commit,
+                    request["protected_repository_paths"], temporary_root, offline_env,
+                )
+            except (OSError, UpstreamMergeError) as error:
+                trial_error = str(error)
         # 第七项：主干密钥扫描。内部已把任何异常转成 failed 项，这里不会抛出。
         secret_scan = _preflight_secret_scan(root, fork_head, request.get("gates") or [], temporary_root, offline_env)
         run_git(root, "worktree", "add", "--detach", str(worktree), fork_head)
@@ -1330,16 +1439,26 @@ def run_preflight(
         )
         merge_exit_code = completed.returncode
         conflict_paths = sorted({entry["path"] for entry in unmerged_entries(worktree)})
-        if conflict_paths:
-            blockers.append(f"试合并存在 {len(conflict_paths)} 个冲突文件")
-            scanner_deferred_reason = "试合并存在冲突；扫描器覆盖在冲突解决后由 U-2 surface-scan 承担"
+        if (
+            conflict_paths and completed.returncode == 1
+            and run_git(worktree, "rev-parse", "--verify", "MERGE_HEAD", check=False).stdout.strip() == upstream["commit"]
+        ):
+            scanner_deferred_reason = "试合并有冲突，默认扫描未覆盖完整候选"
+            if trial_commit is None:
+                blockers.append("缺少完整候选扫描：以已定型的双父提交重新运行 preflight --trial-commit")
             run_git(worktree, "merge", "--abort", check=False)
-        elif completed.returncode != 0:
+        elif completed.returncode != 0 or conflict_paths:
             detail = completed.stderr.strip() or completed.stdout.strip()
-            blockers.append("试合并失败且没有可审计冲突：" + detail)
+            blockers.append("试合并未得到正常的合并或冲突状态：" + detail)
             scanner_deferred_reason = "试合并失败"
-        else:
-            # fork 树快照来自主仓库自身：预检开头已确认它是干净的受维护分支 HEAD。
+        resolved_worktree = worktree
+        if trial_binding is not None and trial_scan is not None and trial_scan["outcome"] in {"passed", "drift"}:
+            # 默认拼树只报告冲突。候选快照与构建均在通过绑定校验的定型提交上运行。
+            resolved_worktree = temporary_root / "resolved-trial"
+            run_git(root, "worktree", "add", "--detach", str(resolved_worktree), trial_binding["commit"])
+            scanner_deferred_reason = None
+        if resolved_worktree != worktree or (trial_commit is None and completed.returncode == 0 and not conflict_paths):
+            # fork 快照及候选快照必须精确绑定当前比较的两棵树。
             fork_output = temporary_root / "fork-source-to-sink.json"
             try:
                 run_egress_snapshot(root, fork_output, env=offline_env)
@@ -1347,34 +1466,43 @@ def run_preflight(
                     load_json(fork_output, "preflight fork snapshot"),
                     "preflight fork snapshot",
                 )
+                _preflight_snapshot_records(fork_snapshot, fork_head, commit_tree(root, fork_head))
             except (OSError, UpstreamMergeError) as error:
+                fork_snapshot = None
                 checks.append({"id": "egressscan-fork", "status": "failed", "error": str(error)})
                 blockers.append("fork 发送面快照失败：" + str(error))
-            # 临时提交只存在于 detached worktree，便于让 scanner/build 看到干净树。
-            run_git(
-                worktree,
-                "-c",
-                "user.name=Sub2API Upstream Preflight",
-                "-c",
-                "user.email=upstream-preflight@sub2apiplus.invalid",
-                "commit",
-                "--no-verify",
-                "-m",
-                f"preflight: Sub2API {upstream['tag']}",
-            )
-            merge_commit = rev_parse(worktree, "HEAD^{commit}")
-            merge_tree = commit_tree(worktree, merge_commit)
+            if resolved_worktree == worktree:
+                # 临时提交只存在于 detached worktree，便于让 scanner/build 看到干净树。
+                run_git(
+                    worktree,
+                    "-c",
+                    "user.name=Sub2API Upstream Preflight",
+                    "-c",
+                    "user.email=upstream-preflight@sub2apiplus.invalid",
+                    "commit",
+                    "--no-verify",
+                    "-m",
+                    f"preflight: Sub2API {upstream['tag']}",
+                )
+            merge_commit = rev_parse(resolved_worktree, "HEAD^{commit}")
+            merge_tree = commit_tree(resolved_worktree, merge_commit)
             # scanner 失败必须成为预检阻断，不能把“未识别发送点”当作通过。
             scanner_output = temporary_root / "source-to-sink.json"
             try:
-                run_egress_snapshot(worktree, scanner_output, env=offline_env)
+                run_egress_snapshot(resolved_worktree, scanner_output, env=offline_env)
                 scanner_snapshot = expect_object(
                     load_json(scanner_output, "preflight source-to-sink snapshot"),
                     "preflight source-to-sink snapshot",
                 )
-                sink_count = scanner_snapshot.get("sink_count")
-                if isinstance(sink_count, bool) or not isinstance(sink_count, int) or sink_count < 0:
-                    raise UpstreamMergeError("egressscan 预检输出 sink_count 非法")
+                sink_count = len(_preflight_snapshot_records(scanner_snapshot, merge_commit, merge_tree))
+                if fork_snapshot is None:
+                    raise UpstreamMergeError("fork 快照无效，候选发送覆盖无法比较")
+                if any(fork_snapshot[key] != scanner_snapshot[key] for key in ("scan_pattern", "build_contexts")):
+                    raise UpstreamMergeError("两棵树的扫描范围或构建矩阵不一致")
+                if trial_binding is not None and trial_scan is not None and trial_scan["outcome"] == "passed":
+                    trial_error = _verify_trial_sink_snapshots(root, fork_head, trial_binding, fork_snapshot, scanner_snapshot)
+                    if trial_error is not None:
+                        raise UpstreamMergeError(trial_error)
                 checks.append(
                     {
                         "id": "egressscan",
@@ -1386,16 +1514,17 @@ def run_preflight(
                     }
                 )
             except (OSError, UpstreamMergeError) as error:
+                scanner_snapshot = None
                 checks.append({"id": "egressscan", "status": "failed", "error": str(error)})
                 blockers.append("egressscan 预检失败：" + str(error))
 
             command_specs = [
-                ("go-build", ["go", "build", "./..."], worktree / "backend"),
-                ("go-vet", ["go", "vet", "./..."], worktree / "backend"),
+                ("go-build", ["go", "build", "./..."], resolved_worktree / "backend"),
+                ("go-vet", ["go", "vet", "./..."], resolved_worktree / "backend"),
                 (
                     "official-egress-tests",
                     ["go", "test", "./internal/officialegress/...", "-count=1"],
-                    worktree / "backend",
+                    resolved_worktree / "backend",
                 ),
             ]
             for check_id, argv, cwd in command_specs:
@@ -1417,13 +1546,22 @@ def run_preflight(
                     blockers.append(f"{check_id} 预检失败")
     finally:
         run_git(root, "worktree", "remove", "--force", str(worktree), check=False)
+        if trial_binding is not None:
+            run_git(root, "worktree", "remove", "--force", str(temporary_root / "resolved-trial"), check=False)
         run_git(root, "worktree", "prune", check=False)
         shutil.rmtree(temporary_root, ignore_errors=True)
 
-    coverage = scanner_coverage(
-        upstream_scan,
-        candidate_sink_diff(fork_snapshot, scanner_snapshot, deferred_reason=scanner_deferred_reason),
-    )
+    candidate_merge = candidate_sink_diff(fork_snapshot, scanner_snapshot, deferred_reason=scanner_deferred_reason)
+    if trial_commit is None:
+        coverage = scanner_coverage(upstream_scan, candidate_merge)
+    else:
+        # 此处留存同次 -X ours 原始诊断；不得用定型树快照填充未检查的默认拼树。
+        upstream_report = scanner_coverage(upstream_scan, {
+            "status": "not_run", "reason": "定型模式未在默认拼树上生成候选快照",
+        })
+        coverage = trial_scanner_coverage(
+            upstream_report, trial_binding, trial_scan, trial_error, candidate_merge=candidate_merge,
+        )
     if coverage["status"] == "blocked":
         blockers.append(
             f"上游新增 {coverage['unregistered_added_count']} 个发送点尚未在主干预先登记"

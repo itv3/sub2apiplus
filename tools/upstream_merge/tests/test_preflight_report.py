@@ -309,7 +309,7 @@ class PureReportTest(unittest.TestCase):
             [item["scan_candidate_id"] for item in parsed["classification_problems"]],
             ["example.com/svc.*Q.QueryUsage@backend/svc/q.go#reqv3_get#1"],
         )
-        self.assertEqual(parse_scanner_check_output("✅ 当前发送面通过\n", "", 0)["outcome"], "passed")
+        self.assertEqual(parse_scanner_check_output("✅ 当前发送面通过：bootstrap=1，受审补录=0，受审移除=0，1A 基础设施=0\n", "", 0)["outcome"], "passed")
         broken = parse_scanner_check_output("", "验证 bootstrap inventory lock 失败：摘要不符\n", 1)
         self.assertEqual(broken["outcome"], "error")
         self.assertIn("inventory lock", broken["error"])
@@ -331,7 +331,7 @@ class PureReportTest(unittest.TestCase):
         )
         self.assertEqual(drift["candidate_merge"], candidate_merge)
         failed = scanner_coverage(parse_scanner_check_output("", SCAN_FAILED_STDERR, 1), candidate_merge)
-        self.assertEqual((failed["status"], failed["unregistered_added_count"]), ("blocked", 2))
+        self.assertEqual((failed["status"], failed["unregistered_added_count"]), ("failed", 2))
 
     def test_scanner_coverage_never_passes_without_a_verdict(self) -> None:
         # 只有"分类不完整"、没有未分类项时，扫描器不会进入基线比较，看不到[新增]，不能判为通过。
@@ -344,7 +344,7 @@ class PureReportTest(unittest.TestCase):
         self.assertEqual(scanner_coverage(parsed, {})["status"], "failed")
         self.assertEqual(scanner_coverage(parse_scanner_check_output("", "make: *** No rule\n", 2), {})["status"], "failed")
         self.assertEqual(scanner_coverage(None, {})["status"], "failed")
-        self.assertEqual(scanner_coverage(parse_scanner_check_output("ok\n", "", 0), {})["status"], "passed")
+        self.assertEqual(scanner_coverage(parse_scanner_check_output("ok\n", "", 0), {})["status"], "failed")
 
     def test_conflict_closure(self) -> None:
         self.assertEqual(
@@ -358,7 +358,7 @@ class PureReportTest(unittest.TestCase):
         self.assertIsNone(scanner_coverage(None, {})["go_mod_tidy"])
         self.assertIsNone(scanner_coverage(parse_scanner_check_output("ok\n", "", 0), {})["go_mod_tidy"])
         tidy = {"status": "passed", "argv": ["go", "mod", "tidy"], "exit_code": 0, "changed": True}
-        for output, exit_code in (("✅ 当前发送面通过\n", 0), (DRIFT_OUTPUT, 1)):
+        for output, exit_code in (("✅ 当前发送面通过：bootstrap=1，受审补录=0，受审移除=0，1A 基础设施=0\n", 0), (DRIFT_OUTPUT, 1)):
             parsed = parse_scanner_check_output(output, "", exit_code)
             parsed["go_mod_tidy"] = tidy
             self.assertEqual(scanner_coverage(parsed, {})["go_mod_tidy"], tidy)
@@ -379,7 +379,7 @@ class PureReportTest(unittest.TestCase):
         self.assertEqual(coverage["status"], "blocked")
         self.assertNotIn("error", coverage)
         self.assertEqual(coverage["go_mod_tidy"], failed)
-        passed = parse_scanner_check_output("✅ 当前发送面通过\n", "", 0)
+        passed = parse_scanner_check_output("✅ 当前发送面通过：bootstrap=1，受审补录=0，受审移除=0，1A 基础设施=0\n", "", 0)
         passed["go_mod_tidy"] = failed
         coverage = scanner_coverage(passed, {})
         self.assertEqual(coverage["status"], "passed")
@@ -439,7 +439,7 @@ for f in backend/*.go; do
     status=1
   fi
 done
-[ $status -eq 0 ] && echo "✅ 当前发送面通过"
+[ $status -eq 0 ] && echo "✅ 当前发送面通过：bootstrap=1，受审补录=0，受审移除=0，1A 基础设施=0"
 exit $status
 """
 FAKE_MAKEFILE = "egress-scanner-check:\n\t@sh scan.sh\n"
