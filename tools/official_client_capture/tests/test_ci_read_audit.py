@@ -1040,22 +1040,29 @@ class ReadAuditRealStraceTests(unittest.TestCase):
                 parsed = ra.filter_stream(lines, ["/"], strict=strict)
                 self.assertNotIn(str(source)[:8], dict(parsed["accesses"]), "路径前缀不能充当完整路径")
                 if strict:
-                    self.assertEqual(dict(parsed["accesses"])[str(source)], ["read"])
+                    kinds = set(dict(parsed["accesses"])[str(source)])
+                    # cat 可额外探测文件元数据，但必须读取完整路径，且不能发生写入等其他访问。
+                    self.assertIn("read", kinds)
+                    self.assertLessEqual(kinds, {"read", "stat"})
                     self.assertGreater(parsed["coverage"]["unresolved"], 0)
 
     def test_real_host_paths_snapshot_and_drift(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as trace_directory:
             root = Path(directory).resolve()
             source = root / "source.txt"; source.write_text("真实宿主输入\n")
-            output = root / "trace.json"
-            command = ra.strace_argv(["/usr/bin/cat", str(source)], output=output, roots=["/"], strict=True)
+            # shell 可能查询工作目录；跟踪输出原子替换不能改变被快照目录的元数据。
+            output = Path(trace_directory).resolve() / "trace.json"
+            # 用 shell 内建读固定文件，保留真实动态链接和宿主依赖；不让 cat 探测设备标准输出。
+            reader = ["/bin/sh", "-c", 'IFS= read -r value < "$1" && [ "$value" = "真实宿主输入" ]', "read-audit", str(source)]
+            command = ra.strace_argv(reader, output=output, roots=["/"], strict=True)
             environment = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "PYTHONDONTWRITEBYTECODE": "1"}
-            subprocess.run(command, env=environment, cwd=root, check=True, stdout=subprocess.DEVNULL, timeout=120)
+            subprocess.run(command, env=environment, cwd=root, check=True, input=b"", capture_output=True, timeout=120)
             discovery = ra.load_trace(output)
             self.assertEqual(discovery["coverage"]["unresolved"], 0)
+            self.assertIn("read", dict(discovery["accesses"])[str(source)])
             self.assertTrue(any(not path.startswith(str(root)) for path, _ in discovery["accesses"]), "真实动态链接器与宿主依赖必须出现")
             inputs = [ra.host_snapshot(path) for path, _ in discovery["accesses"]]
-            subprocess.run(command, env=environment, cwd=root, check=True, stdout=subprocess.DEVNULL, timeout=120)
+            subprocess.run(command, env=environment, cwd=root, check=True, input=b"", capture_output=True, timeout=120)
             trace = ra.load_trace(output)
             report = ra.strict_audit_reads(trace, inputs, repo_root=str(root), data_root=None)
             self.assertTrue(report["coverage_complete"], report)
