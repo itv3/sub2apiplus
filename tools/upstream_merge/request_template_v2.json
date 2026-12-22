@@ -41,7 +41,7 @@
       ]
     },
     "repository": {
-      "managed_ref": "refs/heads/main"
+      "managed_ref": "refs/heads/upgrade"
     },
     "workspace": {
       "worktree": "{plan_root}/worktree",
