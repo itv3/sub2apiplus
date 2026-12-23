@@ -1,0 +1,213 @@
+{
+  "base_commit": "e5176a31dfd98ce01857505fd5f2f3b1bd5fe8ac",
+  "changed_path_count": 10,
+  "current_commit": "49aca8cf71d63ad4103575d22e32dee7a6916bb8",
+  "deleted_frozen_paths": [],
+  "extra_worktree_paths": [],
+  "frozen_edge_count": 7583,
+  "frozen_path_count": 2452,
+  "identity_sha256": "a608e33b8cf5eec49bb19c2249012d1f2a03fcbc483609243f87ece2dff60464",
+  "issued_at_utc": "2026-12-23T18:54:00Z",
+  "mode": "commit",
+  "required_manual_actions": [],
+  "result": "passed_local_evidence_successor",
+  "safety": {
+    "deployment_performed": false,
+    "live_account_used": false,
+    "official_egress_profile_changed": false,
+    "production_config_changed": false,
+    "wire_or_persona_selection_changed": false
+  },
+  "schema_version": "official-egress-upstream-freeze-successor/v1",
+  "scope": "upstream-v0232-preplan-ci-lint-fix-20261224-freeze-successor",
+  "transitions": [
+    {
+      "old_path": "",
+      "path": "Makefile",
+      "predecessor_sha256s": [
+        "edb130b5c80218663ec5b642d08767b1c5a7fc02bf4560a93916e7e568befc5d"
+      ],
+      "reason": "按上游合并流程规则在最终 revision 一次性登记冻结台账的精确后继摘要（v0232-preplan-ci-lint-fix-20261224）；旧收据保持只读，不改变官方客户端画像、Persona、wire 或生产代码。 path=Makefile",
+      "source_receipts": [
+        "docs/egress/maintenance/CODEX_CLI_0147_TO_01491_TERMINAL_STATE_RECEIPT.json",
+        "docs/egress/maintenance/claude-offline-ci-stabilization-transition.json",
+        "docs/egress/maintenance/claude-tool-engineering-final-20261010-successor.json",
+        "docs/egress/maintenance/codex-cli-0151-arm64-typescript-dependency-source-transition.json",
+        "docs/egress/maintenance/codex-cli-0151-worktree-successor.json",
+        "docs/egress/maintenance/upgrade-a071-ci-executor-engineering-freeze-successor.json",
+        "docs/egress/maintenance/upgrade-a073-bytecode-engineering-freeze-successor.json",
+        "docs/egress/maintenance/upgrade-a074-identity-engineering-freeze-successor.json",
+        "docs/egress/maintenance/upstream-claude-ab-mac-recovery-20261008-freeze-successor.json",
+        "docs/egress/maintenance/upstream-claude-b304a-vc4-driver-20261007-freeze-successor.json",
+        "docs/egress/maintenance/upstream-claude-b5b03-recovery-chain-20261007-freeze-successor.json",
+        "docs/egress/maintenance/upstream-claude-midpoint-20261007-freeze-successor.json",
+        "docs/egress/maintenance/upstream-codex-0154-candidate-v14r2-layering-20260921-freeze-successor.json",
+        "docs/egress/maintenance/upstream-codex-0154-runtime-projection-gate-20260923-freeze-successor.json",
+        "docs/egress/maintenance/upstream-codex-01561-r11-20260924-freeze-successor.json",
+        "docs/egress/maintenance/upstream-codex-01561-r13-20260923-freeze-successor.json",
+        "docs/egress/maintenance/upstream-codex-01561-r13-review-fix-20260924-freeze-successor.json",
+        "docs/egress/maintenance/upstream-codex-01561-r2-20260924-freeze-successor.json",
+        "docs/egress/maintenance/upstream-codex-01561-r4-20260924-freeze-successor.json",
+        "docs/egress/maintenance/upstream-codex-01561-r6-20260924-freeze-successor.json",
+        "docs/egress/maintenance/upstream-codex-01561-r6-final-20260924-freeze-successor.json",
+        "docs/egress/maintenance/upstream-codex-01561-r8-20260924-freeze-successor.json",
+        "docs/egress/maintenance/upstream-codex-0157-capture-test-sharding-20260928-freeze-successor.json",
+        "docs/egress/maintenance/upstream-codex-0157-item69-audit-index-20260929-freeze-successor.json",
+        "docs/egress/maintenance/upstream-codex-0157-item70-retained-profiles-20260929-freeze-successor.json",
+        "docs/egress/maintenance/upstream-codex-0157-r18-candidate-stage-replay-20260926-freeze-successor.json",
+        "docs/egress/maintenance/upstream-codex-0157-r18-vc1-recorded-chains-20260926-freeze-successor.json",
+        "docs/egress/maintenance/upstream-codex-0164-registration-20261027-freeze-successor.json",
+        "docs/egress/maintenance/upstream-codex-0165-registration-20261029-freeze-successor.json",
+        "docs/egress/maintenance/upstream-codex-0166-registration-20261031-freeze-successor.json",
+        "docs/egress/maintenance/upstream-codex-entry-e2-01-unit-executor-20261001-freeze-successor.json",
+        "docs/egress/maintenance/upstream-codex-entry-e2-04-entry-gates-20261002-freeze-successor.json",
+        "docs/egress/maintenance/upstream-codex-entry-e2-04-make-test-dedup-20261002-freeze-successor.json",
+        "docs/egress/maintenance/upstream-codex-upgrade-batch1-freeze-successor.json",
+        "docs/egress/maintenance/upstream-merge-framework-v2-source-transition.json",
+        "docs/egress/maintenance/upstream-merge-framework-v3-source-transition.json",
+        "docs/egress/maintenance/upstream-merge-gates-um1-20260930-freeze-successor.json",
+        "docs/egress/maintenance/upstream-second-batch-fast-lane-fixes-freeze-successor.json",
+        "docs/egress/maintenance/upstream-second-batch-fast-lane-freeze-successor.json",
+        "docs/egress/maintenance/upstream-um13-preflight-upstream-sinks-20261001-freeze-successor.json",
+        "docs/egress/maintenance/upstream-um19-gate-fast-first-20261004-freeze-successor.json",
+        "docs/egress/maintenance/upstream-um20-capture-unit-executor-20261004-freeze-successor.json",
+        "docs/egress/maintenance/upstream-v0.2.17-followups-20261020-freeze-successor.json",
+        "docs/egress/maintenance/upstream-v0213-prep-frontend-critical-20261004-freeze-successor.json",
+        "docs/egress/maintenance/upstream-v0232-prep-frontend-critical-20261223-freeze-successor.json",
+        "docs/egress/maintenance/upstream-v0232-preplan-tools-and-tests-20261224-freeze-successor.json"
+      ],
+      "status": "M",
+      "to_sha256": "a302750cbf8c5c598dacc1d7d847442ccfcbdfe3b00ce224e71fc0c9ec6d7d92"
+    },
+    {
+      "old_path": "",
+      "path": "backend/internal/officialegress/claude_fw_g_model_capability_transition_test.go",
+      "predecessor_sha256s": [
+        "1b8dec35e710ef0a6c9f892c44eeb9b575ab73ea0d3fd55333bd069a108a1fdf"
+      ],
+      "reason": "按上游合并流程规则在最终 revision 一次性登记冻结台账的精确后继摘要（v0232-preplan-ci-lint-fix-20261224）；旧收据保持只读，不改变官方客户端画像、Persona、wire 或生产代码。 path=backend/internal/officialegress/claude_fw_g_model_capability_transition_test.go",
+      "source_receipts": [
+        "docs/egress/maintenance/CODEX_CLI_0147_TO_01491_TERMINAL_STATE_RECEIPT.json",
+        "docs/egress/maintenance/claude-fw-g-fable-desktop-title-test-transition.json",
+        "docs/egress/maintenance/claude-fw-h-fable-declared-fallback-test-transition.json",
+        "docs/egress/maintenance/claude-fw-h-legacy-retirement-test-transition.json",
+        "docs/egress/maintenance/claude-fw-h-state-durability-test-transition.json",
+        "docs/egress/maintenance/claude-offline-ci-stabilization-transition.json",
+        "docs/egress/maintenance/historical-source-drift-successor.json",
+        "docs/egress/maintenance/upstream-merge-framework-v2-source-transition.json",
+        "docs/egress/maintenance/upstream-v0232-preplan-tools-and-tests-20261224-freeze-successor.json"
+      ],
+      "status": "M",
+      "to_sha256": "a7a37855017ea89130bd3af485e5d6b4f224d63e3fff6fd5d5e3b14abb5f2c3f"
+    },
+    {
+      "old_path": "",
+      "path": "backend/internal/officialegress/claude_fw_g_three_model_acceptance_attempt_test.go",
+      "predecessor_sha256s": [
+        "42dd7e8420bf83969a37f27ead7a208dbd774c6fa5dd125037ef2b9e7cd234e5"
+      ],
+      "reason": "按上游合并流程规则在最终 revision 一次性登记冻结台账的精确后继摘要（v0232-preplan-ci-lint-fix-20261224）；旧收据保持只读，不改变官方客户端画像、Persona、wire 或生产代码。 path=backend/internal/officialegress/claude_fw_g_three_model_acceptance_attempt_test.go",
+      "source_receipts": [
+        "docs/egress/maintenance/CODEX_CLI_0147_TO_01491_TERMINAL_STATE_RECEIPT.json",
+        "docs/egress/maintenance/upstream-v0232-preplan-tools-and-tests-20261224-freeze-successor.json"
+      ],
+      "status": "M",
+      "to_sha256": "d304af76c0147d470d00e1a1d60ad1b6b3098e7227d544f52b5a6bd7dc01bc90"
+    },
+    {
+      "old_path": "",
+      "path": "backend/internal/officialegress/claude_fw_g_three_model_acceptance_test.go",
+      "predecessor_sha256s": [
+        "007434799aaf462a9622a755e3d00516f6cdc78ec4a331ddc0a14031ee310116"
+      ],
+      "reason": "按上游合并流程规则在最终 revision 一次性登记冻结台账的精确后继摘要（v0232-preplan-ci-lint-fix-20261224）；旧收据保持只读，不改变官方客户端画像、Persona、wire 或生产代码。 path=backend/internal/officialegress/claude_fw_g_three_model_acceptance_test.go",
+      "source_receipts": [
+        "docs/egress/maintenance/CODEX_CLI_0147_TO_01491_TERMINAL_STATE_RECEIPT.json",
+        "docs/egress/maintenance/claude-fw-h-source-transition.json",
+        "docs/egress/maintenance/historical-source-drift-successor.json",
+        "docs/egress/maintenance/upstream-v0232-preplan-tools-and-tests-20261224-freeze-successor.json"
+      ],
+      "status": "M",
+      "to_sha256": "a1d27095300030750307faba82ed66894ca1fa1e3c4d8c333ae88cb2dde93449"
+    },
+    {
+      "old_path": "",
+      "path": "backend/internal/officialegress/claude_fw_h_response_request_id_transition_test.go",
+      "predecessor_sha256s": [
+        "fce18a38d7858073f689906e4f93d317a469d37ba30784e4f05165056c125607"
+      ],
+      "reason": "按上游合并流程规则在最终 revision 一次性登记冻结台账的精确后继摘要（v0232-preplan-ci-lint-fix-20261224）；旧收据保持只读，不改变官方客户端画像、Persona、wire 或生产代码。 path=backend/internal/officialegress/claude_fw_h_response_request_id_transition_test.go",
+      "source_receipts": [
+        "docs/egress/maintenance/CODEX_CLI_0147_TO_01491_TERMINAL_STATE_RECEIPT.json",
+        "docs/egress/maintenance/claude-persona-release-catalog-transition.json",
+        "docs/egress/maintenance/historical-source-drift-successor.json",
+        "docs/egress/maintenance/upstream-merge-framework-v2-source-transition.json",
+        "docs/egress/maintenance/upstream-v0232-preplan-tools-and-tests-20261224-freeze-successor.json"
+      ],
+      "status": "M",
+      "to_sha256": "47ae78f494bf04e67990687fe7a145048e0758756fee720d38fe2792181a6849"
+    },
+    {
+      "old_path": "",
+      "path": "backend/internal/officialegress/claude_fw_h_third_party_strict_transition_test.go",
+      "predecessor_sha256s": [
+        "3357f32efea0a21d956e8b1e77dc04cd34ae9b56eaeab1d068112da32695badb"
+      ],
+      "reason": "按上游合并流程规则在最终 revision 一次性登记冻结台账的精确后继摘要（v0232-preplan-ci-lint-fix-20261224）；旧收据保持只读，不改变官方客户端画像、Persona、wire 或生产代码。 path=backend/internal/officialegress/claude_fw_h_third_party_strict_transition_test.go",
+      "source_receipts": [
+        "docs/egress/maintenance/CODEX_CLI_0147_TO_01491_TERMINAL_STATE_RECEIPT.json",
+        "docs/egress/maintenance/claude-fw-h-bare-chat-route-test-transition.json",
+        "docs/egress/maintenance/claude-fw-h-fable-declared-fallback-test-transition.json",
+        "docs/egress/maintenance/claude-fw-h-legacy-retirement-test-transition.json",
+        "docs/egress/maintenance/claude-fw-h-state-durability-test-transition.json",
+        "docs/egress/maintenance/historical-source-drift-successor.json",
+        "docs/egress/maintenance/upstream-merge-framework-v2-source-transition.json",
+        "docs/egress/maintenance/upstream-v0232-preplan-tools-and-tests-20261224-freeze-successor.json"
+      ],
+      "status": "M",
+      "to_sha256": "ed0f19ea21ddc04d348034b23b7b3cec77b4b1add9dfcd3612f27cba348d4896"
+    },
+    {
+      "old_path": "",
+      "path": "backend/internal/officialegress/upstream_v023_source_transition_test.go",
+      "predecessor_sha256s": [
+        "1b259dd24b39a8ed1225afcf8d1f632154deab94e17dadb34f35382d44d78061"
+      ],
+      "reason": "按上游合并流程规则在最终 revision 一次性登记冻结台账的精确后继摘要（v0232-preplan-ci-lint-fix-20261224）；旧收据保持只读，不改变官方客户端画像、Persona、wire 或生产代码。 path=backend/internal/officialegress/upstream_v023_source_transition_test.go",
+      "source_receipts": [
+        "docs/egress/maintenance/remove-antigravity-keeper-20261023-closeout-freeze-successor.json",
+        "docs/egress/maintenance/upstream-v0.2.3-post-bootstrap-source-successor.json",
+        "docs/egress/maintenance/upstream-v0.2.3-source-transition.json",
+        "docs/egress/maintenance/upstream-v0232-preplan-tools-and-tests-20261224-freeze-successor.json"
+      ],
+      "status": "M",
+      "to_sha256": "a1b33778c1891b4b97368dc9b28ee25db93b13f28062261580bad6955e5cc1db"
+    },
+    {
+      "old_path": "",
+      "path": "backend/internal/service/upstream_v023_source_transition_test.go",
+      "predecessor_sha256s": [
+        "6693ef71517984c2fcf77c0f71fce7f7cc7e09bb3202c9e776c459484fc55aa9"
+      ],
+      "reason": "按上游合并流程规则在最终 revision 一次性登记冻结台账的精确后继摘要（v0232-preplan-ci-lint-fix-20261224）；旧收据保持只读，不改变官方客户端画像、Persona、wire 或生产代码。 path=backend/internal/service/upstream_v023_source_transition_test.go",
+      "source_receipts": [
+        "docs/egress/maintenance/remove-antigravity-keeper-20261023-closeout-freeze-successor.json",
+        "docs/egress/maintenance/upstream-v0.2.3-post-bootstrap-source-successor.json",
+        "docs/egress/maintenance/upstream-v0.2.3-source-transition.json",
+        "docs/egress/maintenance/upstream-v0232-preplan-tools-and-tests-20261224-freeze-successor.json"
+      ],
+      "status": "M",
+      "to_sha256": "dbafe9ca3640302bf40ae2267d764ce99b25067ab9ddca3f335744ed401b9f9a"
+    }
+  ],
+  "unregistered_path_count": 2,
+  "unregistered_paths": [
+    "backend/internal/officialegress/upstream_source_transition_generic_test.go",
+    "backend/internal/service/upstream_source_transition_generic_test.go"
+  ],
+  "verification": [
+    "go test ./internal/officialegress -run 'Frozen|Transition|Successor|Drift|Retirement' -count=1",
+    "go test ./internal/service -run 'Frozen|Transition|Successor|Drift' -count=1",
+    "make check-egress-spec-ci"
+  ]
+}
