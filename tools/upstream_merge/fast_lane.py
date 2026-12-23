@@ -48,7 +48,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .canonical import expect_object, file_binding, load_json
+from .canonical import expect_object, expect_sha256, file_binding, load_json, sha256_bytes
 from .errors import UpstreamMergeError
 from .fast_attribution import CLASS_FROZEN_PENDING, CLASS_FUNCTIONAL, CLASSIFICATIONS
 from .gate_runner import (
@@ -336,6 +336,17 @@ def _inline_step(name: str, label: str, inline: Callable[[], tuple[int, str]]) -
     return Step(name=name, argv=("(本进程内执行)", label), inline=inline)
 
 
+# 与预检（workflow.run_preflight）完全一致的 5 个离线 Go 环境变量，确保本地快线与预检离线语义等价。
+OFFLINE_GO_ENV_ITEMS: tuple[tuple[str, str], ...] = (
+    ("GOPROXY", "off"),
+    ("GOSUMDB", "off"),
+    ("GONOPROXY", "none"),
+    ("GOVCS", "*:off"),
+    ("GOTOOLCHAIN", "local"),
+)
+OFFLINE_GO_ENV_KEYS: tuple[str, ...] = tuple(key for key, _value in OFFLINE_GO_ENV_ITEMS)
+
+
 def _targeted_steps(context: FastContext) -> list[Step]:
     manifest = context.manifest
     go = manifest["go"]
@@ -343,8 +354,17 @@ def _targeted_steps(context: FastContext) -> list[Step]:
     if go["fallback_full_go"]:
         for tag in BUILD_TAGS:
             base = _go_test_step(tag)
-            # 快线不用 -json 事件流：归因直接读 go test 的文本输出。
-            steps.append(replace(base, go_json_name=None, attribution=ATTRIBUTION_GO_TEST))
+            # 快线不用 -json 事件流：归因直接读分存的完整 stdout/stderr，并附带标签/包集元数据与离线变量。
+            steps.append(
+                replace(
+                    base,
+                    env=base.env + OFFLINE_GO_ENV_ITEMS,
+                    go_json_name=None,
+                    attribution=ATTRIBUTION_GO_TEST,
+                    capture_streams=True,
+                    evidence_meta=(("tags", tag or "default"), ("packages", "./...")),
+                )
+            )
     else:
         for label, tags in GO_TAG_SETS:
             packages = go["tag_sets"][label]["packages"]
@@ -354,7 +374,10 @@ def _targeted_steps(context: FastContext) -> list[Step]:
                         name=f"go-test-{label}-targeted",
                         argv=tuple(go_test_argv(tags, packages)),
                         cwd="backend",
+                        env=OFFLINE_GO_ENV_ITEMS,
                         attribution=ATTRIBUTION_GO_TEST,
+                        capture_streams=True,
+                        evidence_meta=(("tags", tags or "default"), ("packages", ",".join(packages))),
                     )
                 )
     frontend = manifest["frontend"]
@@ -390,6 +413,7 @@ def build_fast_lanes(context: FastContext) -> list[Lane]:
                 Step(
                     "check-egress-spec",
                     ("make", "-k", f"CODEX_SPEC_SOURCE_ROOT={context.codex_source_root}", "check-egress-spec"),
+                    env=OFFLINE_GO_ENV_ITEMS,
                     unit_executor=True,
                     unit_summary_subdir="check-egress-spec",
                     attribution=ATTRIBUTION_EGRESS_SPEC,
@@ -552,6 +576,7 @@ def fast_status_document(
                 if item.log_path and item.log_range
                 else None,
                 "detail": item.detail,
+                **({"evidence": item.evidence} if item.evidence is not None else {}),
             }
         )
     manifest = context.manifest
@@ -760,10 +785,346 @@ def run_fast(
             results, jobs=jobs, elapsed=elapsed, supplement_reasons=context.manifest["supplement_reasons"]
         ),
         progress=render_fast_progress,
+        candidate_commit=context.commit,
+        candidate_tree=context.tree,
     )
     document = fast_status_document(context, results, started_at=started_at, finished_at=_now(), elapsed=elapsed)
     sha = write_fast_status(context.status_file, document)
     stream.write(render_closing(context, document, sha).encode("utf-8"))
     stream.flush()
     return fast_exit_code(document["result"]), document
+
+
+# ---------------------------------------------------------------------------
+# 预检委托等价核验（B2）：强制比对 preflight 的 delegated 绑定与同 C/T 快线的实际执行记录
+# ---------------------------------------------------------------------------
+
+REQUIRED_EGRESS_GO_TEST_PACKAGES = (
+    "./internal/officialegress/...",
+    "./cmd/egressruntimedump/",
+    "./cmd/egresscatalogstage/",
+    "./cmd/egressprofiledump/",
+    "./cmd/egressreleasegraphdump/",
+    "./cmd/egressbindingdump/",
+    "./cmd/egressconflictinventory/",
+    "./cmd/egressseal/",
+    "./cmd/egressscan/",
+)
+DELEGATION_TARGET_UNIT = "egress-spec:egress-spec-go-test"
+
+
+def _extract_go_version(value: Any) -> str | None:
+    """提取标准化 Go 版本字符串（如 go1.27.5），兼容 check_toolchain 返回的 dict 与字符串。"""
+
+    if isinstance(value, dict):
+        raw = value.get("version")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+        return None
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def verify_preflight_delegation(
+    preflight_report: dict[str, Any],
+    fast_status: dict[str, Any],
+    *,
+    repository_root: Path | None = None,
+) -> dict[str, Any]:
+    """核验预检 ``official-egress-tests`` 委托到快线 ``egress-spec:egress-spec-go-test`` 的严格等价性。
+
+    核验项（任一不满足即抛 ``UpstreamMergeError`` 阻断）：
+    1. 预检报告中存在 ``id="official-egress-tests", status="delegated"`` 且携带完整绑定；
+    2. 快线状态文件属于 ``FAST_STATUS_SCHEMA`` 且绑定同一 ``commit``（C）与 ``tree``（T）；
+    3. 快线存在 ``egress-spec/check-egress-spec`` 步骤及其统一调度执行器 ``summary.json``；
+    4. 执行器汇总里存在 ``egress-spec:egress-spec-go-test`` 单元且无未执行单元，单元未被信号终止或超时；
+    5. 必须存在完整的旁路 ``sidecar.json``（严禁在 sidecar 缺失时回退裸日志），且其 ``commit``／``tree``／``truncated=False``、
+       ``stdout``／``stderr`` 存在且 SHA-256 精确匹配、包集完整未过滤（包含 ``./internal/officialegress/...`` 与全部 8 个命令包）、
+       有效标签／GOFLAGS／工具链 Go 版本／5 个离线环境变量与预检及快线状态三方精确等价；
+    6. 额外 8 个命令包独立通过（若单元本身失败则必须经统一归因规则确认仅 ``internal/officialegress`` 冻结摘要待台账）。
+    """
+
+    from .fast_attribution import (
+        EGRESS_SPEC_EXTRA_COMMAND_PACKAGES,
+        classify_egress_spec_summary,
+        parse_go_test_output,
+        _relative_package,
+    )
+
+    checks = preflight_report.get("checks")
+    if not isinstance(checks, list):
+        raise UpstreamMergeError("预检报告缺少 checks 数组")
+    delegated = next(
+        (item for item in checks if isinstance(item, dict) and item.get("id") == "official-egress-tests"),
+        None,
+    )
+    if delegated is None or delegated.get("status") != "delegated":
+        raise UpstreamMergeError("预检报告未包含 delegated 状态的 official-egress-tests 检查项")
+    if delegated.get("delegated_to") != DELEGATION_TARGET_UNIT:
+        raise UpstreamMergeError(
+            f"预检委托目标单元非法：{delegated.get('delegated_to')!r}，期望 {DELEGATION_TARGET_UNIT!r}"
+        )
+
+    expected_commit = delegated.get("commit")
+    expected_tree = delegated.get("tree")
+    if not expected_commit or not expected_tree:
+        raise UpstreamMergeError("预检委托记录缺少 C/T 提交与树绑定")
+
+    if fast_status.get("schema_version") != FAST_STATUS_SCHEMA or fast_status.get("mode") != "fast":
+        raise UpstreamMergeError("快线状态文件 schema 或 mode 非法")
+    fast_repo = fast_status.get("repository") or {}
+    if fast_repo.get("commit") != expected_commit or fast_repo.get("tree") != expected_tree:
+        raise UpstreamMergeError(
+            f"快线 C/T 绑定与预检委托不一致：fast=({fast_repo.get('commit')}, {fast_repo.get('tree')}) "
+            f"!= preflight=({expected_commit}, {expected_tree})"
+        )
+
+    # 核对工具链约束（Go 版本：统一使用 go env GOVERSION 格式，兼容 dict["version"] 与字符串）
+    expected_constraints = delegated.get("constraints") or {}
+    expected_go = _extract_go_version((expected_constraints.get("toolchain") or {}).get("go"))
+    if not expected_go:
+        raise UpstreamMergeError("预检委托记录缺少 Go 工具链版本约束，无法证明工具链等价")
+    actual_toolchain = ((fast_status.get("environment") or {}).get("toolchain")) or {}
+    actual_go = _extract_go_version(actual_toolchain.get("go"))
+    if not actual_go:
+        raise UpstreamMergeError("快线状态缺少实际 Go 工具链版本证据，无法证明工具链等价")
+    if expected_go != actual_go:
+        raise UpstreamMergeError(f"工具链 Go 版本不等价：preflight={expected_go} != fast={actual_go}")
+
+    egress_step = next(
+        (
+            step
+            for step in (fast_status.get("steps") or [])
+            if isinstance(step, dict)
+            and step.get("lane") == "egress-spec"
+            and step.get("step") == "check-egress-spec"
+        ),
+        None,
+    )
+    if egress_step is None or egress_step.get("status") not in ("passed", "failed"):
+        raise UpstreamMergeError("快线未实际执行 egress-spec/check-egress-spec 步骤")
+    step_evidence = egress_step.get("evidence") or {}
+    summary_raw = step_evidence.get("unit_summary_path")
+    if not isinstance(summary_raw, str) or not summary_raw:
+        # 兼容从 log_dir 推导默认执行器汇总路径
+        log_dir_raw = fast_status.get("log_dir")
+        if isinstance(log_dir_raw, str) and log_dir_raw:
+            summary_raw = str(Path(log_dir_raw) / "egress-spec-check-egress-spec-units" / "check-egress-spec" / "summary.json")
+    if not isinstance(summary_raw, str) or not Path(summary_raw).is_file():
+        raise UpstreamMergeError(f"快线缺少出站规格执行器汇总文件：{summary_raw}")
+
+    # 核对 GOFLAGS 与 5 个离线环境变量约束
+    expected_goflags = expected_constraints.get("goflags", "")
+    if not isinstance(expected_goflags, str):
+        raise UpstreamMergeError("预检委托记录 GOFLAGS 约束非法")
+    actual_goflags = step_evidence.get("goflags", "")
+    if not isinstance(actual_goflags, str) or expected_goflags != actual_goflags:
+        raise UpstreamMergeError(f"GOFLAGS 不等价：preflight={expected_goflags!r} != fast={actual_goflags!r}")
+    expected_offline = expected_constraints.get("offline")
+    if not isinstance(expected_offline, dict):
+        raise UpstreamMergeError("预检委托记录缺少离线环境变量约束")
+    actual_offline = step_evidence.get("offline")
+    if not isinstance(actual_offline, dict):
+        raise UpstreamMergeError("快线步骤缺少离线环境变量证据")
+    for key in OFFLINE_GO_ENV_KEYS:
+        expected_val = expected_offline.get(key)
+        if not isinstance(expected_val, str) or not expected_val:
+            raise UpstreamMergeError(f"预检委托记录缺少离线环境变量 {key} 约束")
+        if actual_offline.get(key) != expected_val:
+            raise UpstreamMergeError(
+                f"离线环境变量 {key} 不等价：preflight={expected_val!r} != fast={actual_offline.get(key)!r}"
+            )
+
+    summary = expect_object(load_json(Path(summary_raw), "egress-spec summary"), "egress-spec summary")
+    if summary.get("units_not_run"):
+        raise UpstreamMergeError(f"出站规格执行器存在未执行单元：{summary['units_not_run']}")
+    target_unit = next(
+        (u for u in (summary.get("units") or []) if isinstance(u, dict) and u.get("unit_id") == DELEGATION_TARGET_UNIT),
+        None,
+    )
+    if target_unit is None:
+        raise UpstreamMergeError(f"出站规格执行器汇总缺少目标单元 {DELEGATION_TARGET_UNIT}")
+    if target_unit.get("signal") or target_unit.get("timed_out"):
+        raise UpstreamMergeError(f"目标单元 {DELEGATION_TARGET_UNIT} 被信号终止或超时")
+
+    # 强制校验 sidecar（禁止在 sidecar 缺失时静默回退裸日志）。
+    # 兼容两种合法布局：
+    # 1) summary 单元条目显式携带 sidecar（dict/str）；
+    # 2) unit_executor.py run-commands 真实布局：summary 单元条目不含 sidecar 键，
+    #    实际 sidecar 位于 <log_dir>/../units/<stem>.sidecar.json，并由同目录
+    #    <stem>.record.json（受 summary.record_sha256 锚定）记录 sidecar.path 与 sidecar.sha256。
+    sidecar_info = target_unit.get("sidecar")
+    sidecar_path: Path | None = None
+    expected_sidecar_sha: str | None = None
+    if isinstance(sidecar_info, dict) and isinstance(sidecar_info.get("path"), str) and sidecar_info["path"]:
+        sidecar_path = Path(sidecar_info["path"])
+        if isinstance(sidecar_info.get("sha256"), str) and sidecar_info["sha256"]:
+            expected_sidecar_sha = sidecar_info["sha256"]
+    elif isinstance(sidecar_info, str) and sidecar_info:
+        sidecar_path = Path(sidecar_info)
+    elif isinstance(target_unit.get("log"), str) and target_unit["log"]:
+        log_path = Path(target_unit["log"])
+        stem = log_path.name.removesuffix(".log")
+        units_dir = log_path.parent.parent / "units"
+        record_path = units_dir / f"{stem}.record.json"
+        if record_path.is_symlink():
+            raise UpstreamMergeError(f"目标单元 {DELEGATION_TARGET_UNIT} 的 record 文件不得为符号链接：{record_path}")
+        if record_path.is_file():
+            record_raw = record_path.read_bytes()
+            expected_record_sha = target_unit.get("record_sha256")
+            if isinstance(expected_record_sha, str) and expected_record_sha:
+                if sha256_bytes(record_raw) != expect_sha256(expected_record_sha, "单元 record 摘要"):
+                    raise UpstreamMergeError(f"目标单元 {DELEGATION_TARGET_UNIT} 的 record.json 摘要不匹配（疑似被篡改）")
+            record_obj = expect_object(load_json(record_path, "单元 record"), "单元 record")
+            rec_sidecar = record_obj.get("sidecar")
+            if isinstance(rec_sidecar, dict) and isinstance(rec_sidecar.get("path"), str) and rec_sidecar["path"]:
+                sidecar_path = Path(rec_sidecar["path"])
+                if isinstance(rec_sidecar.get("sha256"), str) and rec_sidecar["sha256"]:
+                    expected_sidecar_sha = rec_sidecar["sha256"]
+        if sidecar_path is None:
+            candidate_sidecar = units_dir / f"{stem}.sidecar.json"
+            if candidate_sidecar.exists() or candidate_sidecar.is_symlink():
+                sidecar_path = candidate_sidecar
+    if sidecar_path is None or sidecar_path.is_symlink() or not sidecar_path.is_file():
+        raise UpstreamMergeError(f"目标单元 {DELEGATION_TARGET_UNIT} 缺少有效 sidecar 留证（禁止回退裸日志）")
+    if expected_sidecar_sha is not None:
+        actual_sidecar_sha = sha256_bytes(sidecar_path.read_bytes())
+        if actual_sidecar_sha != expect_sha256(expected_sidecar_sha, "sidecar 摘要"):
+            raise UpstreamMergeError(f"目标单元 {DELEGATION_TARGET_UNIT} 的 sidecar 文件摘要不匹配（疑似被篡改）")
+
+    sidecar = expect_object(load_json(sidecar_path, "egress-spec-go-test sidecar"), "egress-spec-go-test sidecar")
+    if sidecar.get("truncated") is not False:
+        raise UpstreamMergeError("egress-spec-go-test 旁路输出被截断或缺少 truncated=false 声明")
+    if sidecar.get("commit") != expected_commit or sidecar.get("tree") != expected_tree:
+        raise UpstreamMergeError(
+            f"egress-spec-go-test sidecar C/T 绑定不一致：sidecar=({sidecar.get('commit')}, {sidecar.get('tree')}) "
+            f"!= preflight=({expected_commit}, {expected_tree})"
+        )
+    if sidecar.get("tags") != "default":
+        raise UpstreamMergeError(f"egress-spec-go-test 构建标签不是默认标签：{sidecar.get('tags')!r}")
+    if not isinstance(sidecar.get("goflags"), str) or sidecar.get("goflags") != expected_goflags:
+        raise UpstreamMergeError(
+            f"egress-spec-go-test 实际 GOFLAGS 不等价：{sidecar.get('goflags')!r} != {expected_goflags!r}"
+        )
+    sidecar_go = _extract_go_version((sidecar.get("toolchain") or {}).get("go"))
+    if not sidecar_go:
+        raise UpstreamMergeError("egress-spec-go-test sidecar 缺少实际 Go 工具链版本证据")
+    if sidecar_go != expected_go:
+        raise UpstreamMergeError(
+            f"egress-spec-go-test sidecar Go 版本不等价：sidecar={sidecar_go} != preflight={expected_go}"
+        )
+    sidecar_offline = sidecar.get("offline")
+    if not isinstance(sidecar_offline, dict):
+        raise UpstreamMergeError("egress-spec-go-test sidecar 缺少离线环境变量证据")
+    for key in OFFLINE_GO_ENV_KEYS:
+        expected_val = expected_offline[key]
+        if sidecar_offline.get(key) != expected_val:
+            raise UpstreamMergeError(
+                f"egress-spec-go-test sidecar 离线环境变量 {key} 不等价：sidecar={sidecar_offline.get(key)!r} != preflight={expected_val!r}"
+            )
+    sidecar_pkgs = sidecar.get("packages")
+    if not isinstance(sidecar_pkgs, list) or not sidecar_pkgs:
+        raise UpstreamMergeError("egress-spec-go-test sidecar 缺少完整 packages 列表")
+    if not set(REQUIRED_EGRESS_GO_TEST_PACKAGES).issubset(set(sidecar_pkgs)):
+        missing = sorted(set(REQUIRED_EGRESS_GO_TEST_PACKAGES) - set(sidecar_pkgs))
+        raise UpstreamMergeError(f"egress-spec-go-test 包集被过滤，缺少：{missing}")
+    sidecar_cmd = sidecar.get("command")
+    if not isinstance(sidecar_cmd, list) or not sidecar_cmd:
+        raise UpstreamMergeError("egress-spec-go-test sidecar 缺少 command 列表")
+    if any(arg in ("-run", "-skip", "-tags") or str(arg).startswith(("-run=", "-skip=", "-tags=")) for arg in sidecar_cmd):
+        raise UpstreamMergeError(f"egress-spec-go-test 命令带过滤或非默认标签参数：{sidecar_cmd}")
+    sidecar_exit = sidecar.get("exit_code")
+    if type(sidecar_exit) is not int:
+        raise UpstreamMergeError(f"egress-spec-go-test sidecar 退出码非法：{sidecar_exit!r}")
+    if bool(target_unit.get("passed")) != (sidecar_exit == 0):
+        raise UpstreamMergeError(
+            f"egress-spec-go-test sidecar 退出码 {sidecar_exit} 与单元状态 passed={target_unit.get('passed')!r} 矛盾"
+        )
+
+    out_parts: list[str] = []
+    for stream_key in ("stdout", "stderr"):
+        s_info = sidecar.get(stream_key)
+        if not isinstance(s_info, dict):
+            raise UpstreamMergeError(f"egress-spec-go-test sidecar 缺少完整 {stream_key} 描述")
+        s_path_raw = s_info.get("path")
+        if not isinstance(s_path_raw, str) or not s_path_raw:
+            raise UpstreamMergeError(f"egress-spec-go-test 缺少完整 {stream_key} 文件路径")
+        s_path = Path(s_path_raw)
+        if s_path.is_symlink() or not s_path.is_file():
+            raise UpstreamMergeError(f"egress-spec-go-test 缺少完整 {stream_key} 文件：{s_path}")
+        expected_sha = expect_sha256(s_info.get("sha256"), f"egress-spec-go-test {stream_key} 摘要")
+        raw_bytes = s_path.read_bytes()
+        actual_sha = sha256_bytes(raw_bytes)
+        if actual_sha != expected_sha:
+            raise UpstreamMergeError(
+                f"egress-spec-go-test {stream_key} 实际 SHA-256 与 sidecar 不一致（疑似被截断或篡改）"
+            )
+        recorded_bytes = s_info.get("bytes")
+        if recorded_bytes is not None and (type(recorded_bytes) is not int or recorded_bytes != len(raw_bytes)):
+            raise UpstreamMergeError(
+                f"egress-spec-go-test {stream_key} 字节数与 sidecar 不一致：{len(raw_bytes)} != {recorded_bytes!r}"
+            )
+        out_parts.append(raw_bytes.decode("utf-8", errors="replace"))
+    unit_text = "\n".join(out_parts)
+
+    # 核对命令本身未被过滤（若 summary 单元带 argv）
+    unit_argv = target_unit.get("argv") or []
+    if any(arg in ("-run", "-skip", "-tags") or str(arg).startswith(("-run=", "-skip=", "-tags=")) for arg in unit_argv):
+        raise UpstreamMergeError(f"目标单元 {DELEGATION_TARGET_UNIT} argv 含过滤或标签参数：{unit_argv}")
+
+    segments, _ = parse_go_test_output(unit_text)
+    if not segments:
+        raise UpstreamMergeError(f"目标单元 {DELEGATION_TARGET_UNIT} 输出中未解析到 go test 包结果，证据不完整")
+    seen_rel = {
+        _relative_package(seg.package): seg.verdict
+        for seg in segments
+        if _relative_package(seg.package) is not None
+    }
+    if "internal/officialegress" not in seen_rel:
+        raise UpstreamMergeError("egress-spec-go-test 输出缺少 internal/officialegress 包实跑记录")
+    # 额外 8 个命令包必须独立通过（verdict == "ok"），不随移交流程豁免。
+    failed_or_missing_extra = [
+        pkg for pkg in EGRESS_SPEC_EXTRA_COMMAND_PACKAGES if seen_rel.get(pkg) != "ok"
+    ]
+    if failed_or_missing_extra:
+        raise UpstreamMergeError(
+            f"快线额外 8 个命令包未全部独立通过：{failed_or_missing_extra}"
+        )
+
+    attribution_result: dict[str, Any] | None = None
+    if not target_unit.get("passed"):
+        recompute_root = repository_root
+        if recompute_root is None and isinstance(fast_repo.get("root"), str):
+            candidate_root = Path(fast_repo["root"])
+            if (candidate_root / "docs" / "egress" / "maintenance").is_dir():
+                recompute_root = candidate_root
+        attribution = classify_egress_spec_summary(
+            Path(summary_raw),
+            repository_root=recompute_root,
+            expected_commit=expected_commit,
+            expected_tree=expected_tree,
+            require_extra_packages_passed=True,
+        )
+        if attribution.classification != CLASS_FROZEN_PENDING:
+            raise UpstreamMergeError(
+                f"被委托单元 {DELEGATION_TARGET_UNIT} 失败且不能归因为待台账闭合：{attribution.reason}"
+            )
+        attribution_result = {
+            "classification": attribution.classification,
+            "reason": attribution.reason,
+            "failed_tests": attribution.failed_tests,
+            "recomputed_paths": attribution.recomputed_paths,
+        }
+
+    return {
+        "result": "verified",
+        "delegated_check_id": "official-egress-tests",
+        "delegated_to": DELEGATION_TARGET_UNIT,
+        "commit": expected_commit,
+        "tree": expected_tree,
+        "unit_passed": bool(target_unit.get("passed")),
+        "extra_command_packages_passed": list(EGRESS_SPEC_EXTRA_COMMAND_PACKAGES),
+        "attribution": attribution_result,
+    }
 

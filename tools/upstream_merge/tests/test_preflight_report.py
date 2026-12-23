@@ -944,5 +944,200 @@ class RunPreflightOfflineEnvTest(CoveredTagsFixture):
         self.assertIs(captured["snapshot"], captured["sink_scan"])
 
 
+class DefaultDiagnosticHardeningTest(unittest.TestCase):
+    """C1 默认诊断防假绿与受限伴生错误归并测试。"""
+
+    def test_three_false_green_negatives_and_two_stale_cases_are_blocked(self) -> None:
+        # 反例 1：仅有 syntax_fallback_files，在默认诊断中必须阻断（failed），不得降级 passed。
+        only_fallback = parse_scanner_check_output(
+            '❌ 发送面相对基线发生漂移：\n  [变更] [基线元数据] syntax_fallback_files: "" → "darwin/arm64:backend/a.go"\n',
+            "",
+            1,
+        )
+        cov = scanner_coverage(only_fallback, {})
+        self.assertEqual(cov["status"], "failed")
+        self.assertIn("syntax_fallback_files", cov["error"])
+
+        # 反例 2：元数据漂移混入未知错误，必须判 error/failed。
+        mixed_unknown = parse_scanner_check_output(
+            '  [变更] [基线元数据] packages_loaded: "900" → "912"\n',
+            "unexpected fatal panic inside analyzer\n",
+            1,
+        )
+        self.assertEqual(mixed_unknown["outcome"], "error")
+        self.assertEqual(scanner_coverage(mixed_unknown, {})["status"], "failed")
+
+        # 反例 3：退出 0 且成功行夹带未识别错误，必须判 error/failed。
+        zero_with_extra = parse_scanner_check_output(
+            "✅ 当前发送面通过：bootstrap=1，受审补录=0，受审移除=0，1A 基础设施=0\n",
+            "WARNING: hidden failure line\n",
+            0,
+        )
+        self.assertEqual(zero_with_extra["outcome"], "error")
+        self.assertEqual(scanner_coverage(zero_with_extra, {})["status"], "failed")
+
+        # 反例 4：仅报部分组缺失，必须阻断（failed）。
+        partial_group = parse_scanner_check_output(
+            "❌ 发送面相对基线发生漂移：\n"
+            "  [变更] upstream-v0232-additions 上游新增发送点只出现 3/5 条：合并前必须全部缺失、合并后必须全部出现\n",
+            "",
+            1,
+        )
+        cov_partial = scanner_coverage(partial_group, {})
+        self.assertEqual(cov_partial["status"], "failed")
+        self.assertIn("部分组", cov_partial["error"])
+
+        # 反例 5：仅报陈旧基础设施豁免，必须阻断（failed）。
+        stale_ex = parse_scanner_check_output(
+            "❌ 发送面相对基线发生漂移：\n"
+            "  [变更] github.com/Wei-Shaw/sub2api/internal/service.*ContentModerationService.moderationHTTPClient@backend/internal/service/content_moderation.go#factory_httpclient_pool#1  post-bootstrap 基础设施豁免已陈旧\n",
+            "",
+            1,
+        )
+        cov_stale = scanner_coverage(stale_ex, {})
+        self.assertEqual(cov_stale["status"], "failed")
+        self.assertIn("陈旧基础设施豁免", cov_stale["error"])
+
+    def test_restricted_companion_empty_endpoint_collapse_and_trial_attribution(self) -> None:
+        from tools.upstream_merge.preflight_report import trial_scanner_coverage
+
+        cid = "github.com/Wei-Shaw/sub2api/internal/repository.*upstreamRequestGzipTransport.RoundTrip@backend/internal/repository/http_upstream_gzip_request.go#roundtripper_roundtrip#1"
+        mod_cid = "github.com/Wei-Shaw/sub2api/internal/service.*ContentModerationService.moderationHTTPClient@backend/internal/service/content_moderation.go#factory_httpclient_pool#1"
+        first_stderr = (
+            "扫描失败：1 条 sink 未匹配任何分类规则：\n"
+            f"  - {cid}  ((net/http.RoundTripper).RoundTrip @ backend/internal/repository/http_upstream_gzip_request.go:32)\n\n"
+            "1 条分类结果不完整：\n"
+            f'  - {cid}：endpoint_evidence 非法: ""\n'
+        )
+        first = parse_scanner_check_output("", first_stderr, 2)
+        second_stdout = (
+            "❌ 发送面相对基线发生漂移：\n"
+            f"  [新增] {cid}  (RoundTrip)\n"
+            f"  [变更] {mod_cid}  post-bootstrap 基础设施豁免已陈旧\n"
+            '  [变更] [基线元数据] syntax_fallback_files: "" → "darwin/arm64:backend/a.go"\n'
+        )
+        second = parse_scanner_check_output(second_stdout, "", 1)
+        second["unclassified"] = first["unclassified"]
+        second["before_temporary_classification"] = first
+        second["temporarily_classified"] = [cid]
+        second["unresolved_conflict_count"] = 3
+
+        # 1. 首轮精确未分类 ID 的伴生空 endpoint_evidence 在次轮消失后被归并到 collapsed_companion_problems，
+        # 不再阻塞在 classification_problems；但未分类本身仍保留在 unregistered_added_sinks，
+        # 且默认拼树的 syntax_fallback 与陈旧豁免仍使默认诊断为 failed。
+        diag = scanner_coverage(second, {"status": "not_run"})
+        self.assertEqual(diag["classification_problems"], [])
+        self.assertEqual(len(diag["collapsed_companion_problems"]), 1)
+        self.assertEqual(diag["status"], "failed")
+        self.assertEqual(len(diag["unclassified_sinks"]), 1)
+
+        # 2. 同轮 F/C 原始快照均无类型回退，且 mod_cid 在 F 和 C 中均保留、cid 不在 C 中 -> 定型树干净通过且附逐项归因证明。
+        clean_trial = parse_scanner_check_output("✅ 当前发送面通过：bootstrap=1，受审补录=0，受审移除=0，1A 基础设施=0\n", "", 0)
+        mod_rec = {"scan_candidate_id": mod_cid, "persona": "out-of-scope", "line_hint": 10}
+        fork_snap = {"sinks": [mod_rec], "syntax_fallback_files": []}
+        trial_snap = {"sinks": [{**mod_rec, "line_hint": 15}], "syntax_fallback_files": []}
+        cov = trial_scanner_coverage(
+            diag,
+            {"commit": "a" * 40, "tree": "b" * 40},
+            clean_trial,
+            None,
+            candidate_merge={"status": "computed"},
+            fork_snapshot=fork_snap,
+            trial_snapshot=trial_snap,
+        )
+        self.assertEqual(cov["status"], "passed", cov.get("error"))
+        self.assertEqual(cov["default_diagnostic_attribution"]["status"], "attributed_to_default_merge_only")
+        kinds = {item["kind"] for item in cov["default_diagnostic_attribution"]["proofs"]}
+        self.assertEqual(kinds, {"default_only_stale_exemption", "default_only_syntax_fallback"})
+
+        # 3. 若 F/C 快照中 mod_cid 并未保留，无法证明属默认拼树特有 -> 必须继续阻断。
+        cov_missing = trial_scanner_coverage(
+            diag,
+            {"commit": "a" * 40, "tree": "b" * 40},
+            clean_trial,
+            None,
+            candidate_merge={"status": "computed"},
+            fork_snapshot=fork_snap,
+            trial_snapshot={"sinks": [], "syntax_fallback_files": []},
+        )
+        self.assertEqual(cov_missing["status"], "failed")
+        self.assertIn("陈旧豁免无法由同轮 F/C 快照证明保留", cov_missing["error"])
+
+        # 4. 非精确未分类 ID 引起的分类问题（真实冲突）绝不被归并。
+        real_conflict_first = parse_scanner_check_output(
+            "",
+            "扫描失败：1 条 sink 未匹配任何分类规则：\n"
+            f"  - {cid}  (RoundTrip)\n"
+            "1 条分类结果不完整：\n"
+            '  - another.RealConflict@backend/x.go#do#1：endpoint_evidence 非法: ""\n',
+            2,
+        )
+        second_with_real = {**second, "before_temporary_classification": real_conflict_first}
+        diag_real = scanner_coverage(second_with_real, {"status": "not_run"})
+        self.assertEqual(len(diag_real["classification_problems"]), 1)
+        cov_real = trial_scanner_coverage(
+            diag_real,
+            {"commit": "a" * 40, "tree": "b" * 40},
+            clean_trial,
+            None,
+            fork_snapshot=fork_snap,
+            trial_snapshot=trial_snap,
+        )
+        self.assertEqual(cov_real["status"], "failed")
+
+    def test_real_egressscan_drift_and_unclassified_boilerplate_lines(self) -> None:
+        # C1 回归：完整复现 backend/cmd/egressscan/main.go:878-879 与 classify.go:904 固定说明行，
+        # 验证不被误判为 outcome="error"，且混入任意未知错误行仍立即判 error 阻断。
+        real_drift_stdout = (
+            "❌ 发送面相对基线发生漂移：\n"
+            "  [新增] github.com/Wei-Shaw/sub2api/internal/pkg/websearch.*ExaProvider.Search"
+            "@backend/internal/pkg/websearch/exa.go#net_http_client_do#1  ((*net/http.Client).Do @ backend/internal/pkg/websearch/exa.go:60)\n"
+            "  [消失] github.com/Wei-Shaw/sub2api/internal/service.*UpstreamBillingProbeService.probeLoadedAccount"
+            "@backend/internal/service/upstream_billing_probe.go#facade_http_upstream_do_tls#1  ((github.com/Wei-Shaw/sub2api/internal/service.HTTPUpstream).DoWithTLS)\n"
+            "\n"
+            "bootstrap_commit 之后新增的裸 sink 禁止进入 legacy，必须立即失败。\n"
+            "仅 pre-bootstrap 遗漏可进入受审补录清单，并须通过 replay 证明其在锚点提交中已存在。\n"
+        )
+        real_drift_stderr = "exit status 1\nmake: *** [egress-scanner-check] Error 1\n"
+        parsed_drift = parse_scanner_check_output(real_drift_stdout, real_drift_stderr, 2)
+        self.assertEqual(parsed_drift["outcome"], "drift", parsed_drift)
+        self.assertEqual(parsed_drift["unrecognized_lines"], [])
+        self.assertEqual(len(parsed_drift["added"]), 1)
+        self.assertEqual(len(parsed_drift["removed"]), 1)
+
+        # 混入未知错误行必须判 error 阻断
+        drift_with_unknown = parse_scanner_check_output(
+            real_drift_stdout,
+            "扫描失败：加载构建上下文 darwin/arm64: missing go.sum entry\n" + real_drift_stderr,
+            2,
+        )
+        self.assertEqual(drift_with_unknown["outcome"], "error")
+        self.assertIn("加载构建上下文", drift_with_unknown["error"])
+
+        real_unclassified_stderr = (
+            "扫描失败：1 条 sink 未匹配任何分类规则：\n"
+            "  - github.com/Wei-Shaw/sub2api/internal/pkg/websearch.*ExaProvider.Search"
+            "@backend/internal/pkg/websearch/exa.go#net_http_client_do#1  ((*net/http.Client).Do @ backend/internal/pkg/websearch/exa.go:60)\n"
+            "\n"
+            "新增发送点必须在 cmd/egressscan/classify.go 显式登记。\n"
+            "in-scope 必须用 funcExact 精确到函数：多平台共用文件里，文件级通配会产生错误绑定。\n"
+            "exit status 1\n"
+            "make: *** [egress-scanner-check] Error 1\n"
+        )
+        parsed_unclassified = parse_scanner_check_output("", real_unclassified_stderr, 2)
+        self.assertEqual(parsed_unclassified["outcome"], "scan_failed", parsed_unclassified)
+        self.assertEqual(parsed_unclassified["unrecognized_lines"], [])
+        self.assertEqual(len(parsed_unclassified["unclassified"]), 1)
+
+        # 未分类失败中混入未知错误行必须判 error 阻断
+        unclassified_with_unknown = parse_scanner_check_output(
+            "",
+            real_unclassified_stderr + "unexpected panic or compiler failure\n",
+            2,
+        )
+        self.assertEqual(unclassified_with_unknown["outcome"], "error")
+        self.assertIn("unexpected panic", unclassified_with_unknown["error"])
+
+
 if __name__ == "__main__":
     unittest.main()

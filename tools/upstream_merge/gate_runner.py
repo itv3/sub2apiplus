@@ -70,6 +70,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
+from .canonical import sha256_bytes
 from .fast_attribution import classify_egress_spec_summary, classify_go_test_output
 from .toolchain import LINT_BINARY_ENV
 
@@ -123,6 +124,10 @@ class Step:
     # 失败后做归因（快线用）：ATTRIBUTION_GO_TEST 读本步骤在线日志里的输出区间，
     # ATTRIBUTION_EGRESS_SPEC 读执行器汇总。None 表示不归因。
     attribution: str | None = None
+    # 是否把本步骤的完整 stdout 与 stderr 单独落盘并计算摘要、记录底层退出码（用于快线完整留证与预检委托核验）。
+    capture_streams: bool = False
+    # 归因时附带的只读执行元数据（包集、标签、GOFLAGS、离线约束、是否要求复算冻结边等）。
+    evidence_meta: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -141,12 +146,13 @@ class StepResult:
     exit_code: int | None
     duration_seconds: float
     reason: str | None = None
-    # 以下只在快线用：失败归因、归因依据、本步骤输出所在的线日志与字节区间、归因细节。
+    # 以下只在快线用：失败归因、归因依据、本步骤输出所在的线日志与字节区间、归因细节、完整流留证。
     classification: str | None = None
     classification_reason: str | None = None
     log_path: str | None = None
     log_range: tuple[int, int] | None = None
     detail: dict | None = None
+    evidence: dict | None = None
 
     @property
     def key(self) -> str:
@@ -290,6 +296,9 @@ class _Runner:
         *,
         run_docker_steps: bool = True,
         docker_skip_reason: str | None = None,
+        attribution_repo_root: Path | None = None,
+        candidate_commit: str | None = None,
+        candidate_tree: str | None = None,
     ) -> None:
         self.repository_root = repository_root
         self.log_dir = log_dir
@@ -297,6 +306,9 @@ class _Runner:
         self.go_json_dir = env.get(GO_JSON_DIR_ENV) or None
         self.run_docker_steps = run_docker_steps
         self.docker_skip_reason = docker_skip_reason
+        self.attribution_repo_root = attribution_repo_root
+        self.candidate_commit = candidate_commit
+        self.candidate_tree = candidate_tree
         self._lock = threading.Lock()
         self._processes: set[subprocess.Popen[bytes]] = set()
         self._stopping = False
@@ -339,7 +351,19 @@ class _Runner:
         # 本步骤输出在线日志里的起点：子进程与本进程共用同一个文件描述符，位置只能看文件大小。
         log_start = os.fstat(log.fileno()).st_size
         started = time.monotonic()
-        stdout = json_output.open("wb") if json_output is not None else log
+        stdout_path: Path | None = None
+        stderr_path: Path | None = None
+        if step.capture_streams and json_output is None:
+            streams_dir = self.log_dir / "streams"
+            streams_dir.mkdir(parents=True, exist_ok=True)
+            safe_key = f"{lane.name}-{step.name}".replace("/", "_")
+            stdout_path = streams_dir / f"{safe_key}.stdout.log"
+            stderr_path = streams_dir / f"{safe_key}.stderr.log"
+            stdout_handle = stdout_path.open("wb")
+            stderr_handle = stderr_path.open("wb")
+        else:
+            stdout_handle = json_output.open("wb") if json_output is not None else log
+            stderr_handle = log
         try:
             with self._lock:
                 if self._stopping:
@@ -350,8 +374,8 @@ class _Runner:
                     process = subprocess.Popen(
                         argv,
                         cwd=self.repository_root / step.cwd,
-                        stdout=stdout,
-                        stderr=log,
+                        stdout=stdout_handle,
+                        stderr=stderr_handle,
                         env=env,
                         start_new_session=True,
                     )
@@ -366,12 +390,67 @@ class _Runner:
                 with self._lock:
                     self._processes.discard(process)
         finally:
-            if json_output is not None:
-                stdout.close()
+            if stdout_handle is not log:
+                stdout_handle.close()
+            if stderr_handle is not log:
+                stderr_handle.close()
         duration = time.monotonic() - started
         status = "passed" if exit_code == 0 else "failed"
+        evidence: dict | None = None
+        if stdout_path is not None and stderr_path is not None:
+            stdout_bytes = stdout_path.read_bytes()
+            stderr_bytes = stderr_path.read_bytes()
+            if stdout_bytes:
+                log.write(stdout_bytes)
+            if stderr_bytes:
+                log.write(stderr_bytes)
+            evidence = {
+                "command": list(argv),
+                "cwd": step.cwd,
+                "underlying_exit_code": exit_code,
+                "wrapper_exit_code": exit_code,
+                "truncated": False,
+                "commit": self.candidate_commit,
+                "tree": self.candidate_tree,
+                "goflags": env.get("GOFLAGS", ""),
+                "offline": {
+                    "GOPROXY": env.get("GOPROXY", ""),
+                    "GOSUMDB": env.get("GOSUMDB", ""),
+                    "GONOPROXY": env.get("GONOPROXY", ""),
+                    "GOVCS": env.get("GOVCS", ""),
+                    "GOTOOLCHAIN": env.get("GOTOOLCHAIN", ""),
+                },
+                "stdout": {
+                    "path": str(stdout_path),
+                    "sha256": sha256_bytes(stdout_bytes),
+                    "bytes": len(stdout_bytes),
+                },
+                "stderr": {
+                    "path": str(stderr_path),
+                    "sha256": sha256_bytes(stderr_bytes),
+                    "bytes": len(stderr_bytes),
+                },
+                **dict(step.evidence_meta),
+            }
         if unit_out_dir is not None:
             _attach_unit_executor_failures(unit_out_dir / step.unit_summary_subdir, log)
+            if step.attribution == ATTRIBUTION_EGRESS_SPEC:
+                summary_file = unit_out_dir / step.unit_summary_subdir / "summary.json"
+                evidence = {
+                    **(evidence or {}),
+                    "unit_summary_path": str(summary_file),
+                    "wrapper_exit_code": exit_code,
+                    "commit": self.candidate_commit,
+                    "tree": self.candidate_tree,
+                    "goflags": env.get("GOFLAGS", ""),
+                    "offline": {
+                        "GOPROXY": env.get("GOPROXY", ""),
+                        "GOSUMDB": env.get("GOSUMDB", ""),
+                        "GONOPROXY": env.get("GONOPROXY", ""),
+                        "GOVCS": env.get("GOVCS", ""),
+                        "GOTOOLCHAIN": env.get("GOTOOLCHAIN", ""),
+                    },
+                }
         if json_output is not None:
             _append_go_json_failures(json_output, log)
         log.flush()
@@ -384,9 +463,10 @@ class _Runner:
             round(duration, 1),
             log_path=str(self.log_path(lane)),
             log_range=(log_start, log_end),
+            evidence=evidence,
         )
         if status == "failed" and step.attribution is not None:
-            result = self._attribute(result, step, log, log_start, log_end, unit_out_dir)
+            result = self._attribute(result, step, log, log_start, log_end, unit_out_dir, evidence)
         log.write(f"--- [{lane.name}] {step.name}: 退出码 {exit_code}，{duration:.1f} 秒\n".encode("utf-8"))
         if result.classification is not None:
             log.write(f"--- [{lane.name}] {step.name}: 失败归因 {result.classification}：{result.classification_reason}\n".encode("utf-8"))
@@ -419,19 +499,48 @@ class _Runner:
             log_range=(log_start, log_end),
         )
 
-    def _attribute(self, result: StepResult, step: Step, log, log_start: int, log_end: int, unit_out_dir: Path | None) -> StepResult:
+    def _attribute(
+        self,
+        result: StepResult,
+        step: Step,
+        log,
+        log_start: int,
+        log_end: int,
+        unit_out_dir: Path | None,
+        evidence: dict | None = None,
+    ) -> StepResult:
         """对失败步骤做归因（只记录，不改变通过／失败）。归因过程自身出错一律按功能失败处理。"""
 
         try:
+            # 仅在仓库含 docs/egress/maintenance 时启用只读冻结边复算；纯合成测试无该目录时保持向后兼容。
+            recompute_root: Path | None = None
+            candidate_root = self.attribution_repo_root or self.repository_root
+            if candidate_root is not None and (candidate_root / "docs" / "egress" / "maintenance").is_dir():
+                recompute_root = candidate_root
             if step.attribution == ATTRIBUTION_EGRESS_SPEC:
                 if unit_out_dir is None:
                     raise ValueError("出站规格归因需要统一调度执行器记录目录")
-                attribution = classify_egress_spec_summary(unit_out_dir / step.unit_summary_subdir / "summary.json")
+                attribution = classify_egress_spec_summary(
+                    unit_out_dir / step.unit_summary_subdir / "summary.json",
+                    repository_root=recompute_root,
+                    expected_commit=self.candidate_commit,
+                    expected_tree=self.candidate_tree,
+                    require_extra_packages_passed=True,
+                )
             elif step.attribution == ATTRIBUTION_GO_TEST:
-                with open(self.log_path_of(log), "rb") as handle:
-                    handle.seek(log_start)
-                    text = handle.read(log_end - log_start).decode("utf-8", errors="replace")
-                attribution = classify_go_test_output(text)
+                if evidence and isinstance(evidence.get("stdout"), dict) and isinstance(evidence.get("stderr"), dict):
+                    stdout_text = Path(evidence["stdout"]["path"]).read_text(encoding="utf-8", errors="replace")
+                    stderr_text = Path(evidence["stderr"]["path"]).read_text(encoding="utf-8", errors="replace")
+                    text = f"{stdout_text}\n{stderr_text}"
+                else:
+                    with open(self.log_path_of(log), "rb") as handle:
+                        handle.seek(log_start)
+                        text = handle.read(log_end - log_start).decode("utf-8", errors="replace")
+                attribution = classify_go_test_output(
+                    text,
+                    repository_root=recompute_root,
+                    evidence=evidence,
+                )
             else:
                 raise ValueError(f"未知的归因种类：{step.attribution}")
         except Exception as error:  # noqa: BLE001 - 归因失败时保守处理为功能失败
@@ -538,6 +647,8 @@ def run_lanes(
     mode: str = "custom",
     render: Callable[..., str] | None = None,
     progress: Callable[..., str] | None = None,
+    candidate_commit: str | None = None,
+    candidate_tree: str | None = None,
 ) -> tuple[list[StepResult], float]:
     """执行检查线，返回结果与总耗时。
 
@@ -562,6 +673,9 @@ def run_lanes(
         base_env,
         run_docker_steps=run_docker_steps,
         docker_skip_reason=docker_skip_reason,
+        attribution_repo_root=repository_root,
+        candidate_commit=candidate_commit,
+        candidate_tree=candidate_tree,
     )
     started = time.monotonic()
     results: dict[str, list[StepResult]] = {}

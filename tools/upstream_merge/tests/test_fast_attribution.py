@@ -75,32 +75,60 @@ class RealTrialLogTest(unittest.TestCase):
             if segment.verdict == "FAIL"
         }
 
+    def filtered_without_tightened_ambiguous(self) -> str:
+        """剔除已收紧移出白名单的 5 条歧义用例（4 条 v4 提交绑定不一致 + 1 条裸 invalid argument），
+        验证其余 41 条纯摘要比对失败仍全部命中白名单。"""
+
+        removed_tests = {
+            "TestUpstreamMergeFrameworkV4SuccessorIsFrozen",
+            "TestUpstreamMergeFrameworkV4SuccessorRejectsMutation",
+            "TestUpstreamMergeFrameworkV4SuccessorServiceIsFrozen",
+            "TestUpstreamMergeFrameworkV4SuccessorServiceRejectsMutation",
+            "TestUpstreamV0180SourceTransitionIsFrozen",
+        }
+        out: list[str] = []
+        skip = False
+        for line in self.text.splitlines():
+            if line.startswith("--- FAIL: "):
+                name = line.split()[2]
+                skip = name in removed_tests
+                if skip:
+                    continue
+            elif skip:
+                if line[:1] in (" ", "\t"):
+                    continue
+                skip = False
+            out.append(line)
+        return "\n".join(out) + "\n"
+
     def test_fixture_has_the_real_frozen_failures_of_both_packages(self) -> None:
         failed = self.failures()
         self.assertEqual(set(failed), {"internal/officialegress", "internal/service"})
         self.assertEqual(sum(len(names) for names in failed.values()), 46)
 
-    def test_every_real_v0217_frozen_failure_is_still_attributed_to_the_pending_ledger(self) -> None:
+    def test_tightened_whitelist_blocks_ambiguous_v4_and_invalid_argument_in_v0217_fixture(self) -> None:
+        # 收紧后，v0.2.17 历史日志里含歧义的 v4 提交绑定不一致与裸 invalid argument 必须阻断（判 functional）。
         result = classify_go_test_output(self.text)
-        self.assertEqual(result.classification, CLASS_FROZEN_PENDING, result.reason)
-        self.assertEqual(len(result.failed_tests), 46)
-        self.assertEqual(sorted(set(result.packages)), ["internal/officialegress", "internal/service"])
+        self.assertEqual(result.classification, CLASS_FUNCTIONAL)
+        self.assertIn("TestUpstreamMergeFrameworkV4SuccessorIsFrozen", result.reason)
+        # 剔除这 5 条歧义用例（其中 2 个同名 TestUpstreamV0180SourceTransitionIsFrozen 分别位于两包，共 6 条）后，
+        # 其余 40 条纯摘要比对用例全部归因 pending_ledger。
+        clean = classify_go_test_output(self.filtered_without_tightened_ambiguous())
+        self.assertEqual(clean.classification, CLASS_FROZEN_PENDING, clean.reason)
+        self.assertEqual(len(clean.failed_tests), 40)
+        self.assertEqual(sorted(set(clean.packages)), ["internal/officialegress", "internal/service"])
 
-    def test_the_failures_with_vague_messages_are_covered_by_registered_compound_entries(self) -> None:
-        # 失败信息只有“条目非法”“提交绑定不一致”“invalid argument”的 8 个真实失败，靠组合条件特例登记。
-        result = classify_go_test_output(self.text)
+    def test_the_three_remaining_claude_compound_entries_stay_covered(self) -> None:
+        result = classify_go_test_output(self.filtered_without_tightened_ambiguous())
+        self.assertEqual(result.classification, CLASS_FROZEN_PENDING, result.reason)
         for name in (
             "TestClaudeOfficialClientOnlyTransitionIsFrozen",
             "TestClaudeOfflineCIStabilizationTransitionIsFrozen",
             "TestClaudeOfflineReleaseRepairTransitionIsFrozen",
-            "TestUpstreamMergeFrameworkV4SuccessorIsFrozen",
-            "TestUpstreamMergeFrameworkV4SuccessorServiceRejectsMutation",
-            "TestUpstreamV0180SourceTransitionIsFrozen",
         ):
             self.assertIn(name, result.failed_tests)
 
-    def test_without_the_compound_and_special_entries_exactly_those_failures_become_functional(self) -> None:
-        # 去掉组合条件特例与 invalid argument 特例，v0.2.17 夹具里恰有这些用例变成功能失败（报告里要列数量与原因）。
+    def test_without_the_compound_entries_exactly_those_failures_become_functional(self) -> None:
         from tools.upstream_merge import fast_attribution, frozen_test_sources
 
         original = (dict(frozen_test_sources.FROZEN_COMPOUND_SOURCES), dict(frozen_test_sources.FROZEN_SPECIAL_SOURCES))
@@ -123,7 +151,8 @@ class RealTrialLogTest(unittest.TestCase):
         self.assertEqual(sum(name.startswith("TestUpstreamMergeFrameworkV4Successor") for name in vague), 4)
 
     def test_one_extra_functional_failure_turns_the_whole_step_functional(self) -> None:
-        mixed = self.text.replace(
+        base = self.filtered_without_tightened_ambiguous()
+        mixed = base.replace(
             "FAIL\tgithub.com/Wei-Shaw/sub2api/internal/officialegress",
             "--- FAIL: TestSomethingElseBreaks (0.00s)\n    other_test.go:9: expected 1, got 2\n"
             "FAIL\tgithub.com/Wei-Shaw/sub2api/internal/officialegress",
@@ -134,7 +163,8 @@ class RealTrialLogTest(unittest.TestCase):
         self.assertIn("TestSomethingElseBreaks", result.reason)
 
     def test_a_failure_in_another_package_makes_the_step_functional(self) -> None:
-        result = classify_go_test_output(self.text + frozen_block("internal/handler"))
+        base = self.filtered_without_tightened_ambiguous()
+        result = classify_go_test_output(base + frozen_block("internal/handler"))
         self.assertEqual(result.classification, CLASS_FUNCTIONAL)
         self.assertIn("internal/handler", result.reason)
 
@@ -380,25 +410,24 @@ class WhitelistAuditTest(unittest.TestCase):
             set(COMPOUND_HELPER_EVIDENCE), {helper for entries in FROZEN_COMPOUND_SOURCES.values() for _marker, helper in entries}
         )
 
-    def test_invalid_argument_special_has_exactly_the_two_audited_sources(self) -> None:
-        source = "internal/service/upstream_v0180_source_transition_test.go"
-        self.assertEqual(FROZEN_SPECIAL_SOURCES[source], ("invalid argument",))
-        lines = self.source_lines(source)
-        sites = [index for index, line in enumerate(lines) if "os.ErrInvalid" in line and "return" in line]
-        self.assertEqual(len(sites), 2, "os.ErrInvalid 的来源数量变了，需要重新核对")
-        # 第二处必须落在对回执里每个路径当前摘要的核对里
-        tail = "\n".join(lines[sites[1] - 8 : sites[1] + 1])
-        for fragment in ("os.ReadFile(", "Digest(", "auditedSourceCurrentStateAcceptedService("):
-            self.assertIn(fragment, tail)
-        # 第一处之前先做了回执自摘要校验（内容被改会先报自摘要不一致）
-        head = "\n".join(lines[: sites[0]])
-        self.assertIn("validateUpstreamSourceTransitionIdentity(raw, receipt.IdentitySHA256", head)
+    def test_v4_ambiguous_commit_binding_and_invalid_argument_are_excluded(self) -> None:
+        # B1 收紧规则：移除歧义过宽的 v4 混合提交绑定标记与裸 invalid argument 特例，仅保留纯摘要不匹配标记。
+        self.assertEqual(FROZEN_SPECIAL_SOURCES, {})
+        for pkg in ("internal/officialegress", "internal/service"):
+            src = f"{pkg}/upstream_merge_framework_v4_successor_test.go"
+            markers = registered_markers(src)
+            self.assertIn("上游合并框架 v0.2.3 successor 当前摘要不一致：", markers)
+            self.assertNotIn("上游合并框架 v0.2.3 successor 通用 transition 提交绑定不一致", markers)
+        self.assertNotIn("invalid argument", registered_markers("internal/service/upstream_v0180_source_transition_test.go"))
 
     def test_registered_markers_combine_all_three_registries(self) -> None:
         source = "internal/officialegress/claude_official_client_only_transition_test.go"
         self.assertIn("Claude official-client-only transition 条目非法", registered_markers(source))
         self.assertEqual(registered_markers("internal/service/billing_service_test.go"), ())
-        self.assertEqual(registered_markers("internal/service/upstream_v0180_source_transition_test.go")[-1], "invalid argument")
+        self.assertEqual(
+            registered_markers("internal/officialegress/upstream_v0180_source_transition_test.go"),
+            ("上游 v0.1.180 source transition 当前摘要不一致：",),
+        )
 
     def test_known_functional_tests_are_not_registered(self) -> None:
         # 四个误判反例所在的文件，以及名字带 Retirement／Transition 的功能测试所在的文件，一律不在白名单里
@@ -433,7 +462,7 @@ class EgressSpecSummaryTest(unittest.TestCase):
         return path
 
     def frozen_log(self) -> str:
-        return FIXTURE.read_text(encoding="utf-8")
+        return frozen_block("internal/officialegress")
 
     def test_only_go_test_unit_failed_with_frozen_log_is_pending(self) -> None:
         summary = self.write_summary(
@@ -512,6 +541,271 @@ class EgressSpecSummaryTest(unittest.TestCase):
             diagnostic=[{"unit_id": "egress-spec:egress-spec-go-test", "kind": "diagnostic", "passed": False}],
         )
         self.assertEqual(classify_egress_spec_summary(summary).classification, CLASS_FROZEN_PENDING)
+
+
+class RecomputeAndEvidenceAttributionTest(unittest.TestCase):
+    """B1 统一归因与完整留证测试：只读冻结边复算、截断、缺证、错绑、混合失败与额外 8 包。"""
+
+    def setUp(self) -> None:
+        import subprocess
+        from tools.upstream_merge.canonical import sha256_bytes
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name) / "repo"
+        self.repo.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=self.repo, check=True)
+        self.target = self.repo / "README_CN.md"
+        self.prior_content = b"prior readme\n"
+        self.prior_sha = sha256_bytes(self.prior_content)
+        self.drifted_content = b"drifted readme\n"
+        self.drifted_sha = sha256_bytes(self.drifted_content)
+        self.target.write_bytes(self.drifted_content)
+        maint = self.repo / "docs" / "egress" / "maintenance"
+        maint.mkdir(parents=True)
+        receipt = {
+            "schema_version": "official-egress-upstream-source-transition/v3",
+            "entries": [
+                {
+                    "path": "README_CN.md",
+                    "from_sha256": "0" * 64,
+                    "to_sha256": self.prior_sha,
+                    "reason": "登记 README_CN.md 冻结摘要",
+                }
+            ],
+        }
+        (maint / "synthetic-source-transition.json").write_text(json.dumps(receipt), encoding="utf-8")
+
+    def test_recompute_succeeds_for_exact_registered_ordinary_drift(self) -> None:
+        text = go_failure(
+            "internal/officialegress",
+            "TestUpstreamV023SourceTransitionIsFrozen",
+            "upstream_v023_source_transition_test.go",
+            f"上游 v0.2.3 源码 transition 当前摘要不一致：README_CN.md got={self.drifted_sha} want={self.prior_sha}",
+            263,
+        )
+        result = classify_go_test_output(
+            text,
+            repository_root=self.repo,
+            evidence={
+                "truncated": False,
+                "underlying_exit_code": 1,
+                "commit": "a" * 40,
+                "expected_commit": "a" * 40,
+                "tree": "b" * 40,
+                "expected_tree": "b" * 40,
+            },
+        )
+        self.assertEqual(result.classification, CLASS_FROZEN_PENDING, result.reason)
+        self.assertEqual(len(result.recomputed_paths), 1)
+        item = result.recomputed_paths[0]
+        self.assertEqual(item["path"], "README_CN.md")
+        self.assertEqual(item["current_sha256"], self.drifted_sha)
+        self.assertIn(self.prior_sha, item["registered_prior_sha256s"])
+        self.assertEqual(item["source_receipts"], ["docs/egress/maintenance/synthetic-source-transition.json"])
+
+    def test_recompute_blocks_when_file_has_not_drifted_from_registered_digest(self) -> None:
+        # 候选摘要仍在冻结台账登记集合中 -> 失败不是普通文件漂移（疑似提交错绑或结构错误）-> 必须阻断。
+        self.target.write_bytes(self.prior_content)
+        text = go_failure(
+            "internal/officialegress",
+            "TestUpstreamV023SourceTransitionIsFrozen",
+            "upstream_v023_source_transition_test.go",
+            "上游 v0.2.3 源码 transition 当前摘要不一致：README_CN.md",
+            263,
+        )
+        result = classify_go_test_output(text, repository_root=self.repo)
+        self.assertEqual(result.classification, CLASS_FUNCTIONAL)
+        self.assertIn("已在冻结台账登记集合中", result.reason)
+
+    def test_recompute_blocks_unregistered_path_or_mismatched_got_sha(self) -> None:
+        unreg = go_failure(
+            "internal/officialegress",
+            "TestUpstreamV023SourceTransitionIsFrozen",
+            "upstream_v023_source_transition_test.go",
+            "上游 v0.2.3 源码 transition 当前摘要不一致：unknown.go",
+            263,
+        )
+        self.assertEqual(classify_go_test_output(unreg, repository_root=self.repo).classification, CLASS_FUNCTIONAL)
+        bad_got = go_failure(
+            "internal/officialegress",
+            "TestUpstreamV023SourceTransitionIsFrozen",
+            "upstream_v023_source_transition_test.go",
+            f"上游 v0.2.3 源码 transition 当前摘要不一致：README_CN.md got={'f'*64} want={self.prior_sha}",
+            263,
+        )
+        res = classify_go_test_output(bad_got, repository_root=self.repo)
+        self.assertEqual(res.classification, CLASS_FUNCTIONAL)
+        self.assertIn("与候选实际摘要", res.reason)
+
+    def test_truncated_wrong_commit_and_mixed_exit_code_are_blocked(self) -> None:
+        text = frozen_block()
+        for label, evidence, reason in (
+            ("截断", {"truncated": True, "underlying_exit_code": 1}, "截断"),
+            ("提交错绑", {"commit": "a" * 40, "expected_commit": "b" * 40}, "提交绑定不一致"),
+            ("树错绑", {"tree": "a" * 40, "expected_tree": "b" * 40}, "树绑定不一致"),
+            ("退出码矛盾", {"underlying_exit_code": 0}, "底层真实退出码异常"),
+        ):
+            with self.subTest(label=label):
+                res = classify_go_test_output(text, repository_root=self.repo, evidence=evidence)
+                self.assertEqual(res.classification, CLASS_FUNCTIONAL)
+                self.assertIn(reason, res.reason)
+
+    def test_egress_spec_sidecar_verification_and_tampering_detection(self) -> None:
+        from tools.upstream_merge.canonical import sha256_bytes
+
+        out_path = self.repo / "egress.stdout.log"
+        err_path = self.repo / "egress.stderr.log"
+        log_text = frozen_block()
+        out_path.write_text(log_text, encoding="utf-8")
+        err_path.write_text("", encoding="utf-8")
+        sidecar_path = self.repo / "egress.sidecar.json"
+        sidecar = {
+            "exit_code": 1,
+            "truncated": False,
+            "commit": "c" * 40,
+            "tree": "d" * 40,
+            "stdout": {"path": str(out_path), "sha256": sha256_bytes(log_text.encode("utf-8")), "bytes": len(log_text.encode("utf-8"))},
+            "stderr": {"path": str(err_path), "sha256": sha256_bytes(b""), "bytes": 0},
+        }
+        sidecar_path.write_text(json.dumps(sidecar), encoding="utf-8")
+        summary_path = self.repo / "summary.json"
+        summary_path.write_text(
+            json.dumps({
+                "units": [
+                    {
+                        "unit_id": "egress-spec:egress-spec-go-test",
+                        "passed": False,
+                        "exit_code": 2,
+                        "log": str(out_path),
+                        "sidecar": {"path": str(sidecar_path)},
+                    }
+                ],
+                "units_not_run": [],
+                "diagnostic": [],
+            }),
+            encoding="utf-8",
+        )
+        ok_res = classify_egress_spec_summary(
+            summary_path, repository_root=self.repo, expected_commit="c" * 40, expected_tree="d" * 40
+        )
+        self.assertEqual(ok_res.classification, CLASS_FROZEN_PENDING, ok_res.reason)
+        # 篡改 stdout 导致摘要不匹配 -> 必须阻断
+        out_path.write_text(log_text + "tampered\n", encoding="utf-8")
+        bad_res = classify_egress_spec_summary(
+            summary_path, repository_root=self.repo, expected_commit="c" * 40, expected_tree="d" * 40
+        )
+        self.assertEqual(bad_res.classification, CLASS_FUNCTIONAL)
+        self.assertIn("摘要不一致", bad_res.reason)
+
+    def test_dotfile_v4_downstream_and_compatibility_v2_recompute_and_reject_non_drift(self) -> None:
+        from tools.upstream_merge.canonical import sha256_bytes
+
+        # 追加 .gitignore 与两条后端文件到合成冻结台账，验证 B1 联调缺口全闭合。
+        gitignore = self.repo / ".gitignore"
+        gi_prior = b"*.tmp\n"
+        gi_prior_sha = sha256_bytes(gi_prior)
+        gi_drifted = b"*.tmp\n.env\n"
+        gi_drifted_sha = sha256_bytes(gi_drifted)
+        gitignore.write_bytes(gi_drifted)
+
+        compat_file = self.repo / "backend/internal/service/compat_sample_test.go"
+        compat_file.parent.mkdir(parents=True, exist_ok=True)
+        compat_prior_sha = sha256_bytes(b"package service // old\n")
+        compat_drifted = b"package service // new\n"
+        compat_drifted_sha = sha256_bytes(compat_drifted)
+        compat_file.write_bytes(compat_drifted)
+
+        maint = self.repo / "docs" / "egress" / "maintenance"
+        receipt_path = maint / "synthetic-source-transition.json"
+        doc = json.loads(receipt_path.read_text(encoding="utf-8"))
+        doc["entries"].extend([
+            {"path": ".gitignore", "from_sha256": "0" * 64, "to_sha256": gi_prior_sha, "reason": "登记 .gitignore"},
+            {
+                "path": "backend/internal/service/compat_sample_test.go",
+                "from_sha256": "0" * 64,
+                "to_sha256": compat_prior_sha,
+                "reason": "登记 compat_sample_test.go",
+            },
+        ])
+        receipt_path.write_text(json.dumps(doc), encoding="utf-8")
+
+        # 1. .gitignore 漂移 -> 精确提取路径并复算为 pending
+        gi_out = go_failure(
+            "internal/officialegress",
+            "TestUpstreamV023SourceTransitionIsFrozen",
+            "upstream_v023_source_transition_test.go",
+            f"上游 v0.2.3 源码 transition 当前摘要不一致：.gitignore got={gi_drifted_sha} want={gi_prior_sha}",
+            263,
+        )
+        gi_res = classify_go_test_output(gi_out, repository_root=self.repo)
+        self.assertEqual(gi_res.classification, CLASS_FROZEN_PENDING, gi_res.reason)
+        self.assertEqual(gi_res.recomputed_paths[0]["path"], ".gitignore")
+
+        # 2. 两包 v4 下层摘要漂移（纯漂移，非提交绑定不一致）-> 复算为 pending
+        for pkg in ("internal/officialegress", "internal/service"):
+            v4_out = go_failure(
+                pkg,
+                "TestUpstreamMergeFrameworkV4SuccessorIsFrozen",
+                "upstream_merge_framework_v4_successor_test.go",
+                "上游合并框架 v0.2.3 successor 通用 transition 当前摘要漂移：上游 v0.2.3 源码 transition 当前摘要不一致：.gitignore",
+                232,
+            )
+            v4_res = classify_go_test_output(v4_out, repository_root=self.repo)
+            self.assertEqual(v4_res.classification, CLASS_FROZEN_PENDING, v4_res.reason)
+            self.assertEqual(v4_res.recomputed_paths[0]["path"], ".gitignore")
+
+        # 3. compatibility v2 源码漂移 -> 复算为 pending
+        compat_out = go_failure(
+            "internal/service",
+            "TestCompatibilityCodeRetirementClosureIsComplete",
+            "compatibility_code_retirement_closure_test.go",
+            f"多 Persona 控制层 v2 测试源码漂移：path=backend/internal/service/compat_sample_test.go got={compat_drifted_sha} want={compat_prior_sha}",
+            491,
+        )
+        compat_res = classify_go_test_output(compat_out, repository_root=self.repo)
+        self.assertEqual(compat_res.classification, CLASS_FROZEN_PENDING, compat_res.reason)
+        self.assertEqual(compat_res.recomputed_paths[0]["path"], "backend/internal/service/compat_sample_test.go")
+
+        # 4. 反例：v4 真实提交绑定不一致、下层读取/解析失败、变异失败、未登记路径仍 100% 判 functional
+        for label, pkg, file_name, message in (
+            ("v4提交绑定错", "internal/officialegress", "upstream_merge_framework_v4_successor_test.go", "上游合并框架 v0.2.3 successor 通用 transition 提交绑定不一致"),
+            ("v4下层解析错", "internal/service", "upstream_merge_framework_v4_successor_test.go", "上游合并框架 v0.2.3 successor 通用 transition 读取或解析失败：unexpected EOF"),
+            ("v4变异测试失败", "internal/officialegress", "upstream_merge_framework_v4_successor_test.go", "期望命中精确的提交绑定不一致错误，实际=<nil>"),
+            ("未登记点文件", "internal/officialegress", "upstream_v023_source_transition_test.go", "上游 v0.2.3 源码 transition 当前摘要不一致：.env.local"),
+        ):
+            with self.subTest(label=label):
+                out = go_failure(pkg, "TestNegativeCase", file_name, message, 200)
+                self.assertEqual(classify_go_test_output(out, repository_root=self.repo).classification, CLASS_FUNCTIONAL)
+
+    def test_egress_spec_summary_blocks_when_required_extra_command_package_is_missing(self) -> None:
+        # B1 反例：开启 require_extra_packages_passed=True 时，若额外 8 个命令包缺少任意 1 包必须阻断（functional）。
+        log_path = self.repo / "egress-missing-extra.log"
+        # 仅含 internal/officialegress 冻结失败，缺少 8 个 cmd/egress* 包的 ok 行
+        log_path.write_text(frozen_block("internal/officialegress"), encoding="utf-8")
+        summary_path = self.repo / "summary-missing-extra.json"
+        summary_path.write_text(
+            json.dumps({
+                "units": [
+                    {
+                        "unit_id": "egress-spec:egress-spec-go-test",
+                        "passed": False,
+                        "exit_code": 2,
+                        "log": str(log_path),
+                    }
+                ],
+                "units_not_run": [],
+                "diagnostic": [],
+            }),
+            encoding="utf-8",
+        )
+        res = classify_egress_spec_summary(
+            summary_path,
+            repository_root=self.repo,
+            require_extra_packages_passed=True,
+        )
+        self.assertEqual(res.classification, CLASS_FUNCTIONAL)
+        self.assertIn("额外必需命令包未独立通过", res.reason)
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 from unittest import mock
 
@@ -184,10 +185,22 @@ class TrialPreflightTest(CoveredTagsFixture):
             workflow, "_preflight_freeze_coverage", return_value={"status": "computed"},
         ), mock.patch.object(workflow, "_preflight_go_mod_tidy", return_value={"status": "passed"}), mock.patch.object(
             workflow, "run_egress_snapshot", side_effect=snapshot,
-        ), mock.patch.object(workflow, "_preflight_check", return_value={"status": "passed"}) as checks:
+        ), mock.patch.object(workflow, "_preflight_check", return_value={"status": "passed"}) as checks, mock.patch.object(
+            workflow, "verify_trial_retirements", wraps=lambda *a, **kw: None
+        ) as vtr:
             result = workflow.run_preflight(request_path, self.root, trial_commit=commit)
-            self.assertEqual(checks.call_count, 3)
+            # B2：resolved-trial 下 go-build / go-vet 照常实跑，official-egress-tests 委托给同 C/T 快线。
+            self.assertEqual(checks.call_count, 2)
+            delegated = next(item for item in result["checks"] if item.get("id") == "official-egress-tests")
+            self.assertEqual(delegated["status"], "delegated")
+            self.assertEqual(delegated["delegated_to"], "egress-spec:egress-spec-go-test")
+            self.assertEqual(delegated["commit"], commit)
             self.assertEqual(seen, [self.fork, commit])
+            # 恢复真实 verify_trial_retirements（但关闭本轮 5 新硬表，仅验证旧点消失被拦）
+            from tools.upstream_merge import trial_retirements as tr_mod
+            vtr.side_effect = lambda root, fs, ts, b, a, ck, **kw: tr_mod.verify_trial_retirements(
+                root, fs, ts, b, a, ck, enforce_expected_delta=False
+            )
             remove_existing = True
             missing = workflow.run_preflight(request_path, self.root, trial_commit=commit)
         self.assertEqual(result["result"], "ready", result["blockers"])
@@ -282,3 +295,100 @@ class TrialPreflightTest(CoveredTagsFixture):
         self.assertEqual(diagnostic["classification_problems"], first["classification_problems"])
         report = trial_scanner_coverage(diagnostic, {"commit": "a", "tree": "b"}, success, None)
         self.assertEqual(report["status"], "failed")
+
+    def test_preflight_persists_raw_snapshots_and_validates_against_artifacts_schema(self) -> None:
+        # C2 + B2：预检输出落盘时，私有子目录保存 F/C 原始快照与扫描原始 stdout/stderr，
+        # 且整份报告完整满足 tools/upstream_merge_artifacts.schema.json 约束。
+        self.write("backend/go.mod", "module synthetic\n")
+        git(self.root, "add", ".")
+        git(self.root, "commit", "-qm", "准备原始快照与 schema 验证")
+        self.fork = git(self.root, "rev-parse", "HEAD")
+        commit = self.merge_tree(keep_sink=False)
+        request_path = self.root.parent / "request-schema.json"
+        request = {
+            "plan_id": "schema-check-plan",
+            "repository": {"managed_ref": "refs/heads/main"},
+            "upstream": self.upstream("v1.0.1"),
+            "protected_repository_paths": ["protected.txt"],
+        }
+        request_path.write_text(json.dumps(request), encoding="utf-8")
+        output_path = self.root.parent / "preflight-out.json"
+
+        def snapshot(root: Path, output: Path, **kwargs) -> None:
+            head = git(root, "rev-parse", "HEAD")
+            output.write_text(
+                json.dumps({
+                    "source_commit": head,
+                    "source_tree": git(root, "rev-parse", "HEAD^{tree}"),
+                    "scan_pattern": "./...",
+                    "build_contexts": ["linux/amd64"],
+                    "sink_count": 1,
+                    "sinks": [{"scan_candidate_id": "retained"}],
+                }),
+                encoding="utf-8",
+            )
+
+        with mock.patch.object(workflow, "load_request", return_value=request), mock.patch.object(
+            workflow, "load_request_template", return_value={}
+        ), mock.patch.object(workflow, "template_validity", return_value={"status": "passed"}), mock.patch.object(
+            workflow, "ci_job_coverage", return_value={"status": "passed"}
+        ), mock.patch.object(workflow, "_preflight_secret_scan", return_value={"status": "passed"}), mock.patch.object(
+            workflow, "_preflight_freeze_coverage", return_value={"status": "computed"}
+        ), mock.patch.object(workflow, "_preflight_go_mod_tidy", return_value={"status": "passed"}), mock.patch.object(
+            workflow, "run_egress_snapshot", side_effect=snapshot
+        ), mock.patch.object(workflow, "_preflight_check", return_value={"id": "go-build", "status": "passed"}), mock.patch.object(
+            workflow, "verify_trial_retirements", return_value=None
+        ):
+            result = workflow.run_preflight(request_path, self.root, output_path, trial_commit=commit)
+
+        # 验证 C2 私有原始留证目录与 F/C 快照、扫描输出摘要
+        raw_ev = result.get("raw_evidence")
+        self.assertIsInstance(raw_ev, dict)
+        for key in ("fork_snapshot", "candidate_snapshot", "trial_scan"):
+            self.assertIn(key, raw_ev)
+        self.assertTrue(Path(raw_ev["fork_snapshot"]["path"]).is_file())
+        self.assertTrue(Path(raw_ev["candidate_snapshot"]["path"]).is_file())
+        self.assertTrue(Path(raw_ev["trial_scan"]["stdout"]["path"]).is_file())
+        self.assertEqual(len(raw_ev["fork_snapshot"]["sha256"]), 64)
+
+        # 验证 B2 委托检查项的 Go 版本通过 go env GOVERSION 在 resolved-trial/backend 下采集，格式为 "goX.Y.Z"
+        delegated_checks = [c for c in result["checks"] if c.get("id") == "official-egress-tests"]
+        self.assertEqual(len(delegated_checks), 1)
+        self.assertEqual(delegated_checks[0]["status"], "delegated")
+        go_ver = delegated_checks[0]["constraints"]["toolchain"]["go"]
+        if go_ver is not None:
+            self.assertRegex(go_ver, r"^go\d+\.\d+")
+
+        # 验证 _preflight_go_version 在传入目录执行 go env GOVERSION（与 toolchain.py 格式一致）
+        recorded_call: dict[str, object] = {}
+
+        def fake_run_process(argv, *, cwd, check=False, env=None):
+            recorded_call["argv"] = tuple(argv)
+            recorded_call["cwd"] = cwd
+            recorded_call["env"] = dict(env or {})
+            return subprocess.CompletedProcess(argv, 0, stdout="go1.27.5\n", stderr="")
+
+        with mock.patch.object(workflow, "run_process", side_effect=fake_run_process):
+            ver = workflow._preflight_go_version({"GOPROXY": "off"}, self.root / "backend")
+        self.assertEqual(ver, "go1.27.5")
+        self.assertEqual(recorded_call["argv"], ("go", "env", "GOVERSION"))
+        self.assertEqual(recorded_call["cwd"], self.root / "backend")
+
+        # 验证 B2 整份报告严格符合 tools/upstream_merge_artifacts.schema.json
+        schema_path = Path(__file__).resolve().parents[3] / "tools/upstream_merge_artifacts.schema.json"
+        schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        pf_def = schema["$defs"]["preflight"]
+        self.assertIn("covered_tags", pf_def["required"])
+        self.assertIn("covered_tags", pf_def["properties"])
+        self.assertEqual(set(pf_def["required"]) - set(result.keys()), set())
+        self.assertEqual(set(result.keys()) - set(pf_def["properties"].keys()), set())
+        self.assertIn(result["result"], pf_def["properties"]["result"]["enum"])
+        self.assertEqual(set(pf_def["properties"]["result"]["enum"]), {"ready", "blocked"})
+        check_def = schema["$defs"]["preflightCheck"]
+        self.assertIn("delegated", check_def["properties"]["status"]["enum"])
+        for check in result["checks"]:
+            self.assertIn(check["status"], check_def["properties"]["status"]["enum"])
+            self.assertEqual(set(check.keys()) - set(check_def["properties"].keys()), set())
+        # 同时核验 changeDecisionFile 含 mechanical 且 changeDecisionSurface 不含 mechanical
+        self.assertIn("mechanical", schema["$defs"]["changeDecisionFile"]["properties"]["decision_source"]["enum"])
+        self.assertNotIn("mechanical", schema["$defs"]["changeDecisionSurface"]["properties"]["decision_source"]["enum"])

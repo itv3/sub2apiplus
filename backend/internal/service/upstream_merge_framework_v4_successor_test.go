@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -57,7 +58,8 @@ func loadUpstreamMergeFrameworkV4SuccessorService() (upstreamMergeFrameworkV4Ser
 	return upstreamMergeFrameworkV4ServiceCached, upstreamMergeFrameworkV4ServiceLoadErr
 }
 
-func readUpstreamMergeFrameworkV4SuccessorService() (upstreamMergeFrameworkV4ServiceReceipt, error) {
+// parseUpstreamMergeFrameworkV4SuccessorService 仅读取并校验收据 JSON 语法与自摘要，不校验当前工作树源码摘要。
+func parseUpstreamMergeFrameworkV4SuccessorService() (upstreamMergeFrameworkV4ServiceReceipt, error) {
 	var receipt upstreamMergeFrameworkV4ServiceReceipt
 	raw, err := os.ReadFile(filepath.Join("../../..", filepath.FromSlash(upstreamMergeFrameworkV4SuccessorServicePath)))
 	if err != nil {
@@ -80,13 +82,31 @@ func readUpstreamMergeFrameworkV4SuccessorService() (upstreamMergeFrameworkV4Ser
 	if err != nil || upstreamMergeFrameworkV3ServiceDigest(canonical) != receipt.IdentitySHA256 {
 		return receipt, errors.New("上游合并框架 v0.2.3 successor 自摘要不一致")
 	}
+	return receipt, nil
+}
+
+func readUpstreamMergeFrameworkV4SuccessorService() (upstreamMergeFrameworkV4ServiceReceipt, error) {
+	receipt, err := parseUpstreamMergeFrameworkV4SuccessorService()
+	if err != nil {
+		return receipt, err
+	}
 	if err := validateUpstreamMergeFrameworkV4SuccessorService(receipt); err != nil {
 		return receipt, err
 	}
 	return receipt, nil
 }
 
-func validateUpstreamMergeFrameworkV4SuccessorService(receipt upstreamMergeFrameworkV4ServiceReceipt) error {
+// validateUpstreamMergeFrameworkV4SuccessorServiceStructure 校验顶层事实、前序与通用 transition 静态绑定、
+// 下层通用 transition 文件读取／解析／结构及真实提交号绑定、条目静态闭集与路径排序。
+// 明确分离“下层文件读取错／JSON 解析错”、“真实提交号绑定不一致”与“工作树当前源码摘要漂移”三类错误。
+func validateUpstreamMergeFrameworkV4SuccessorServiceStructure(receipt upstreamMergeFrameworkV4ServiceReceipt) error {
+	return validateUpstreamMergeFrameworkV4SuccessorServiceStructureFromRoot("../../..", receipt)
+}
+
+func validateUpstreamMergeFrameworkV4SuccessorServiceStructureFromRoot(
+	repoRoot string,
+	receipt upstreamMergeFrameworkV4ServiceReceipt,
+) error {
 	if receipt.SchemaVersion != "official-egress-upstream-v0.2.3-framework-v3-successor/v1" ||
 		receipt.IssuedAtUTC != "2026-09-09T10:30:00Z" ||
 		receipt.BaseCommit != "681909c2e1bddcbf2a3700c7713e03647507fe26" ||
@@ -108,7 +128,7 @@ func validateUpstreamMergeFrameworkV4SuccessorService(receipt upstreamMergeFrame
 		receipt.Predecessor.SHA256 != "ce48d7b4d6c0adcca18948a55683dcd177dca9be854d588d38da6a2bdde43403" {
 		return errors.New("上游合并框架 v0.2.3 successor 前序非法")
 	}
-	predecessorRaw, err := os.ReadFile(filepath.Join("../../..", filepath.FromSlash(receipt.Predecessor.Path)))
+	predecessorRaw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(receipt.Predecessor.Path)))
 	if err != nil || upstreamMergeFrameworkV3ServiceDigest(predecessorRaw) != receipt.Predecessor.SHA256 {
 		return errors.New("上游合并框架 v0.2.3 successor 前序摘要不一致")
 	}
@@ -119,13 +139,19 @@ func validateUpstreamMergeFrameworkV4SuccessorService(receipt upstreamMergeFrame
 		return errors.New("上游合并框架 v0.2.3 successor 通用 transition 绑定非法")
 	}
 	sourceRaw, err := os.ReadFile(filepath.Join(
-		"../../..", filepath.FromSlash(receipt.SourceTransition.Path),
+		repoRoot, filepath.FromSlash(receipt.SourceTransition.Path),
 	))
 	if err != nil || upstreamMergeFrameworkV3ServiceDigest(sourceRaw) != receipt.SourceTransition.SHA256 {
 		return errors.New("上游合并框架 v0.2.3 successor 通用 transition 摘要不一致")
 	}
-	sourceReceipt, err := readUpstreamV023SourceTransitionService()
-	if err != nil || sourceReceipt.BaseCommit != receipt.SourceTransition.BaseCommit ||
+	sourceReceipt, err := parseUpstreamV023SourceTransitionServiceFromRoot(repoRoot)
+	if err != nil {
+		return fmt.Errorf("上游合并框架 v0.2.3 successor 通用 transition 读取或解析失败：%w", err)
+	}
+	if err := validateUpstreamV023SourceTransitionServiceStructure(sourceReceipt); err != nil {
+		return fmt.Errorf("上游合并框架 v0.2.3 successor 通用 transition 结构校验失败：%w", err)
+	}
+	if sourceReceipt.BaseCommit != receipt.SourceTransition.BaseCommit ||
 		sourceReceipt.CurrentCommit != receipt.SourceTransition.CurrentCommit {
 		return errors.New("上游合并框架 v0.2.3 successor 通用 transition 提交绑定不一致")
 	}
@@ -171,19 +197,48 @@ func validateUpstreamMergeFrameworkV4SuccessorService(receipt upstreamMergeFrame
 			strings.TrimSpace(transition.Reason) == "" {
 			return errors.New("上游合并框架 v0.2.3 successor 条目非法")
 		}
-		current, readErr := os.ReadFile(filepath.Join("../../..", filepath.FromSlash(transition.Path)))
-		if readErr != nil || (upstreamMergeFrameworkV3ServiceDigest(current) != transition.ToSHA256 &&
-			!auditedSourceSuccessorReachesService(
-				transition.Path, transition.ToSHA256, upstreamMergeFrameworkV3ServiceDigest(current),
-			)) {
-			return errors.New("上游合并框架 v0.2.3 successor 当前摘要不一致：" + transition.Path)
-		}
 		paths = append(paths, transition.Path)
 	}
 	if !slices.IsSorted(paths) || len(paths) != len(slices.Compact(append([]string(nil), paths...))) {
 		return errors.New("上游合并框架 v0.2.3 successor 路径未严格排序")
 	}
 	return nil
+}
+
+// validateUpstreamMergeFrameworkV4SuccessorServiceCurrentDigests 分别核对 v4 自身登记的 9 条路径当前摘要，
+// 以及下层 v0.2.3 通用 transition 的工作树当前摘要；不再把下层摘要漂移混报为“提交绑定不一致”。
+func validateUpstreamMergeFrameworkV4SuccessorServiceCurrentDigests(receipt upstreamMergeFrameworkV4ServiceReceipt) error {
+	return validateUpstreamMergeFrameworkV4SuccessorServiceCurrentDigestsFromRoot("../../..", receipt)
+}
+
+func validateUpstreamMergeFrameworkV4SuccessorServiceCurrentDigestsFromRoot(
+	repoRoot string,
+	receipt upstreamMergeFrameworkV4ServiceReceipt,
+) error {
+	for _, transition := range receipt.Transitions {
+		current, readErr := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(transition.Path)))
+		if readErr != nil || (upstreamMergeFrameworkV3ServiceDigest(current) != transition.ToSHA256 &&
+			!auditedSourceSuccessorReachesService(
+				transition.Path, transition.ToSHA256, upstreamMergeFrameworkV3ServiceDigest(current),
+			)) {
+			return errors.New("上游合并框架 v0.2.3 successor 当前摘要不一致：" + transition.Path)
+		}
+	}
+	sourceReceipt, err := parseUpstreamV023SourceTransitionServiceFromRoot(repoRoot)
+	if err != nil {
+		return fmt.Errorf("上游合并框架 v0.2.3 successor 通用 transition 读取或解析失败：%w", err)
+	}
+	if err := validateUpstreamV023SourceTransitionServiceCurrentDigestsFromRoot(repoRoot, sourceReceipt); err != nil {
+		return fmt.Errorf("上游合并框架 v0.2.3 successor 通用 transition 当前摘要漂移：%w", err)
+	}
+	return nil
+}
+
+func validateUpstreamMergeFrameworkV4SuccessorService(receipt upstreamMergeFrameworkV4ServiceReceipt) error {
+	if err := validateUpstreamMergeFrameworkV4SuccessorServiceStructure(receipt); err != nil {
+		return err
+	}
+	return validateUpstreamMergeFrameworkV4SuccessorServiceCurrentDigests(receipt)
 }
 
 func upstreamMergeFrameworkV4SuccessorSupersedesService(path, priorDigest, currentDigest string) bool {
@@ -208,20 +263,128 @@ func upstreamMergeFrameworkV4SuccessorSupersedesService(path, priorDigest, curre
 }
 
 func TestUpstreamMergeFrameworkV4SuccessorServiceIsFrozen(t *testing.T) {
-	if _, err := loadUpstreamMergeFrameworkV4SuccessorService(); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestUpstreamMergeFrameworkV4SuccessorServiceRejectsMutation(t *testing.T) {
-	receipt, err := loadUpstreamMergeFrameworkV4SuccessorService()
+	receipt, err := parseUpstreamMergeFrameworkV4SuccessorService()
 	if err != nil {
 		t.Fatal(err)
 	}
-	mutated := receipt
-	mutated.Transitions = append([]upstreamMergeFrameworkV3ServiceTransition(nil), receipt.Transitions...)
-	mutated.Transitions[0].ToSHA256 = strings.Repeat("0", 64)
-	if err := validateUpstreamMergeFrameworkV4SuccessorService(mutated); err == nil {
-		t.Fatal("变异后的上游合并框架 v0.2.3 successor 被错误接受")
+	// 拆分结构／提交号绑定校验与工作树当前摘要校验，三类错误严格隔离。
+	t.Run("StructureAndBinding", func(t *testing.T) {
+		if err := validateUpstreamMergeFrameworkV4SuccessorServiceStructure(receipt); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("CurrentDigests", func(t *testing.T) {
+		if err := validateUpstreamMergeFrameworkV4SuccessorServiceCurrentDigests(receipt); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestUpstreamMergeFrameworkV4SuccessorServiceRejectsMutation(t *testing.T) {
+	// 从纯收据解析基线出发，不依赖工作树当前源码摘要，确保普通文件漂移时变异测试独立实跑。
+	receipt, err := parseUpstreamMergeFrameworkV4SuccessorService()
+	if err != nil {
+		t.Fatal(err)
 	}
+	if err := validateUpstreamMergeFrameworkV4SuccessorServiceStructure(receipt); err != nil {
+		t.Fatalf("未变异的 v4 successor 收据结构校验意外失败（errNil=%v）", err == nil)
+	}
+
+	t.Run("CommitBindingMismatch", func(t *testing.T) {
+		mutated := receipt
+		mutated.SourceTransition.CurrentCommit = strings.Repeat("a", 40)
+		err := validateUpstreamMergeFrameworkV4SuccessorServiceStructure(mutated)
+		if err == nil || err.Error() != "上游合并框架 v0.2.3 successor 通用 transition 提交绑定不一致" {
+			t.Fatalf("期望命中精确的提交绑定不一致拒绝原因（errNil=%v）", err == nil)
+		}
+	})
+
+	t.Run("DownstreamParseErrorSeparatedFromCommitBinding", func(t *testing.T) {
+		fakeRoot := t.TempDir()
+		predTarget := filepath.Join(fakeRoot, filepath.FromSlash(receipt.Predecessor.Path))
+		if err := os.MkdirAll(filepath.Dir(predTarget), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		predRaw, err := os.ReadFile(filepath.Join("../../..", filepath.FromSlash(receipt.Predecessor.Path)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(predTarget, predRaw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		brokenJSON := []byte("{broken-json")
+		srcTarget := filepath.Join(fakeRoot, filepath.FromSlash(receipt.SourceTransition.Path))
+		if err := os.MkdirAll(filepath.Dir(srcTarget), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(srcTarget, brokenJSON, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		mutated := receipt
+		mutated.SourceTransition.SHA256 = upstreamMergeFrameworkV3ServiceDigest(brokenJSON)
+		err = validateUpstreamMergeFrameworkV4SuccessorServiceStructureFromRoot(fakeRoot, mutated)
+		if err == nil || !strings.Contains(err.Error(), "上游合并框架 v0.2.3 successor 通用 transition 读取或解析失败：") ||
+			strings.Contains(err.Error(), "提交绑定不一致") {
+			t.Fatalf("期望命中下层读取或解析失败错误而非提交绑定不一致（errNil=%v）", err == nil)
+		}
+	})
+
+	t.Run("DownstreamDigestDriftSeparatedFromCommitBinding", func(t *testing.T) {
+		fakeRoot := t.TempDir()
+		for _, rel := range []string{receipt.Predecessor.Path, receipt.SourceTransition.Path} {
+			target := filepath.Join(fakeRoot, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := os.ReadFile(filepath.Join("../../..", filepath.FromSlash(rel)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(target, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		mutated := receipt
+		mutated.Transitions = append([]upstreamMergeFrameworkV3ServiceTransition(nil), receipt.Transitions...)
+		for idx, tr := range mutated.Transitions {
+			target := filepath.Join(fakeRoot, filepath.FromSlash(tr.Path))
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			content := []byte("synthetic-v4-service-file-" + tr.Path)
+			if err := os.WriteFile(target, content, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			mutated.Transitions[idx].ToSHA256 = upstreamMergeFrameworkV3ServiceDigest(content)
+		}
+
+		if err := validateUpstreamMergeFrameworkV4SuccessorServiceStructureFromRoot(fakeRoot, receipt); err != nil {
+			t.Fatalf("仅存在下层工作树普通源码摘要漂移时，结构与提交绑定校验应仍通过（errNil=%v）", err == nil)
+		}
+		driftErr := validateUpstreamMergeFrameworkV4SuccessorServiceCurrentDigestsFromRoot(fakeRoot, mutated)
+		if driftErr == nil || !strings.Contains(driftErr.Error(), "上游合并框架 v0.2.3 successor 通用 transition 当前摘要漂移：") {
+			t.Fatalf("期望命中下层当前摘要漂移拒绝原因（errNil=%v）", driftErr == nil)
+		}
+		if strings.Contains(driftErr.Error(), "提交绑定不一致") {
+			t.Fatalf("下层当前摘要漂移不得误报为提交绑定不一致")
+		}
+
+		targetPath := mutated.Transitions[0].Path
+		mutated.Transitions[0].ToSHA256 = strings.Repeat("0", 64)
+		tamperErr := validateUpstreamMergeFrameworkV4SuccessorServiceCurrentDigestsFromRoot(fakeRoot, mutated)
+		wantErr := "上游合并框架 v0.2.3 successor 当前摘要不一致" + "：" + targetPath
+		if tamperErr == nil || tamperErr.Error() != wantErr {
+			t.Fatalf("期望精确命中被篡改 v4 条目的摘要校验失败（target=%q errNil=%v）", targetPath, tamperErr == nil)
+		}
+	})
+
+	t.Run("EntryToEqualsPredecessor", func(t *testing.T) {
+		mutated := receipt
+		mutated.Transitions = append([]upstreamMergeFrameworkV3ServiceTransition(nil), receipt.Transitions...)
+		mutated.Transitions[0].ToSHA256 = mutated.Transitions[0].PredecessorSHA256s[0]
+		err := validateUpstreamMergeFrameworkV4SuccessorServiceStructure(mutated)
+		if err == nil || err.Error() != "上游合并框架 v0.2.3 successor 条目非法" {
+			t.Fatalf("期望命中精确条目非法拒绝原因（errNil=%v）", err == nil)
+		}
+	})
 }

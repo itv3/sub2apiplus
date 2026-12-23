@@ -42,6 +42,7 @@ FROZEN_TEST_SOURCES: dict[str, tuple[str, ...]] = {
     ),
     "internal/officialegress/upstream_merge_framework_v4_successor_test.go": (
         "上游合并框架 v0.2.3 successor 当前摘要不一致：",
+        "上游合并框架 v0.2.3 successor 通用 transition 当前摘要漂移：",
     ),
     "internal/officialegress/upstream_merge_route_scope_transition_test.go": (
         "上游合并路由作用域 transition 当前摘要不一致：",
@@ -80,6 +81,7 @@ FROZEN_TEST_SOURCES: dict[str, tuple[str, ...]] = {
     ),
     "internal/service/upstream_merge_framework_v4_successor_test.go": (
         "上游合并框架 v0.2.3 successor 当前摘要不一致：",
+        "上游合并框架 v0.2.3 successor 通用 transition 当前摘要漂移：",
     ),
     "internal/service/upstream_source_transition_generic_test.go": (
         "上游 source-transition 节点当前摘要不一致：",
@@ -89,6 +91,9 @@ FROZEN_TEST_SOURCES: dict[str, tuple[str, ...]] = {
     ),
     "internal/service/upstream_v0179_source_transition_test.go": (
         "上游 source transition 当前摘要不一致：",
+    ),
+    "internal/service/upstream_v0180_source_transition_test.go": (
+        "上游 v0.1.180 source transition 当前摘要不一致：",
     ),
     "internal/service/upstream_v023_scanner_successor_transition_test.go": (
         "上游 v0.2.3 scanner successor transition 当前摘要不一致：",
@@ -361,6 +366,7 @@ FROZEN_TEST_SOURCES: dict[str, tuple[str, ...]] = {
     ),
     "internal/service/compatibility_code_retirement_closure_test.go": (
         "兼容代码闭集文件摘要漂移：path=",
+        "多 Persona 控制层 v2 测试源码漂移：path=",
     ),
     "internal/service/sub2api_runtime_stability_source_transition_test.go": (
         "Sub2API 运行稳定性源码摘要漂移：path=",
@@ -393,39 +399,16 @@ FROZEN_COMPOUND_SOURCES: dict[str, tuple[tuple[str, str], ...]] = {
     "internal/officialegress/claude_offline_release_repair_transition_test.go": (
         ("Claude 离线发版修复 transition 条目非法", "claudeOfflineReleaseRepairTargetMatches"),
     ),
-    # v4 successor：``err != nil || 提交号不等`` 里的 err 来自 readUpstreamV023SourceTransition，
-    # 它调用 validateUpstreamV023SourceTransition，其中逐条核对仓库文件的当前摘要（auditedSourceCurrentStateAccepted）；
-    # 同一轮试验区里 v0.2.3 台账自己的测试同时以“当前摘要不一致”失败，互相印证。
-    "internal/officialegress/upstream_merge_framework_v4_successor_test.go": (
-        ("上游合并框架 v0.2.3 successor 通用 transition 提交绑定不一致", "readUpstreamV023SourceTransition"),
-    ),
-    "internal/service/upstream_merge_framework_v4_successor_test.go": (
-        ("上游合并框架 v0.2.3 successor 通用 transition 提交绑定不一致", "readUpstreamV023SourceTransitionService"),
-    ),
 }
 COMPOUND_HELPER_EVIDENCE: dict[str, tuple[str, ...]] = {
     "claudeOfficialClientOnlyTargetMatches": ("os.ReadFile(", "sha256.Sum256(", "codex0151CurrentSourceDigestAccepted("),
     "claudeOfflineCIStabilizationTargetMatches": ("os.ReadFile(", "sha256.Sum256(", "upstreamMergeFrameworkTransitionSupersedes("),
     "claudeOfflineReleaseRepairTargetMatches": ("os.ReadFile(", "sha256.Sum256(", "codex0151CurrentSourceDigestAccepted("),
-    "readUpstreamV023SourceTransition": ("validateUpstreamV023SourceTransition(", "auditedSourceCurrentStateAccepted(", "os.ReadFile("),
-    "readUpstreamV023SourceTransitionService": (
-        "validateUpstreamV023SourceTransitionService(",
-        "auditedSourceCurrentStateAcceptedService(",
-        "os.ReadFile(",
-    ),
 }
 
-# 特例：失败信息只有底层错误 ``invalid argument``，已查清只可能来自摘要比对的失败点。
-#
-# internal/service/upstream_v0180_source_transition_test.go：loadUpstreamV0180SourceTransitionServiceReceipt 返回
-# ``os.ErrInvalid`` 的只有两处——第 62 行的回执字段常量核对，与第 78 行对回执里每个路径的当前摘要核对
-# （``auditedSourceCurrentStateAcceptedService`` 与 ``codex01491TerminalStateSupersedesService`` 都不接受当前摘要时返回）。
-# 第 62 行只有在冻结回执本身被改动并重新签名后才可达：回执的自摘要由其前一步 ``validateUpstreamSourceTransitionIdentity`` 先校验，
-# 内容被改会先报“自摘要不一致”。所以实际可达的是第 78 行，即摘要比对。守卫用例断言该文件里恰有这两处 ``os.ErrInvalid``，
-# 数量变化即说明来源变了，需要重新核对。
-FROZEN_SPECIAL_SOURCES: dict[str, tuple[str, ...]] = {
-    "internal/service/upstream_v0180_source_transition_test.go": ("invalid argument",),
-}
+# 特例白名单已收紧清空：裸底层错误 ``invalid argument`` 无法区分结构非法与普通摘要漂移，
+# 不再作为待台账闭合白名单放行，统一按功能失败阻断。
+FROZEN_SPECIAL_SOURCES: dict[str, tuple[str, ...]] = {}
 
 
 def registered_markers(source: str) -> tuple[str, ...]:

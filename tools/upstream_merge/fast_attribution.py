@@ -29,6 +29,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .canonical import sha256_bytes, sha256_file
+from .errors import UpstreamMergeError
+from .freeze import load_frozen_edges
 from .frozen_test_sources import registered_markers
 
 CLASS_FUNCTIONAL = "functional"
@@ -41,6 +44,17 @@ FROZEN_TEST_PACKAGES = ("internal/officialegress", "internal/service")
 # 出站规格线里允许记为冻结摘要类的单元（去掉 egress-spec: 前缀后的目标名）。
 EGRESS_SPEC_UNIT_PREFIX = "egress-spec:"
 EGRESS_SPEC_FROZEN_UNITS = ("egress-spec-go-test",)
+# 出站规格线中除 internal/officialegress/... 外的 8 个命令包，必须独立通过，不得随移交流程豁免。
+EGRESS_SPEC_EXTRA_COMMAND_PACKAGES = (
+    "cmd/egressruntimedump",
+    "cmd/egresscatalogstage",
+    "cmd/egressprofiledump",
+    "cmd/egressreleasegraphdump",
+    "cmd/egressbindingdump",
+    "cmd/egressconflictinventory",
+    "cmd/egressseal",
+    "cmd/egressscan",
+)
 
 # 失败信息的每一条形如 ``upstream_v0180_source_transition_test.go:120: …``：取出测试源文件名与文字。
 _FAIL_ENTRY_RE = re.compile(r"^(?P<file>[\w.-]+_test\.go):\d+:\s?(?P<text>.*)$")
@@ -52,23 +66,147 @@ _CRASH_MARKER_RE = re.compile(
     r"|# [^\s]+|.*\[build failed\]|.*\[setup failed\])",
     re.MULTILINE,
 )
+# 从失败信息文本中提取候选相对路径与可选 got/want 摘要，供只读冻结边复算核验。
+_PATH_EQ_RE = re.compile(r"\bpath=([^\s，；,:：]+)")
+_COLON_PATH_RE = re.compile(
+    r"(?:不一致|漂移|transition)[：:]\s*([A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*)"
+)
+_GOT_SHA_RE = re.compile(r"\bgot=([0-9a-f]{64})\b")
+_WANT_SHA_RE = re.compile(r"\bwant=([0-9a-f]{64})\b")
+# 允许的仓库相对路径外观（含多级路径、带扩展名文件、顶层合法点文件如 .gitignore 以及 Makefile/Dockerfile，排除无意义词）。
+_PLAUSIBLE_PATH_RE = re.compile(
+    r"^(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+$|^[A-Za-z0-9._-]+\.[A-Za-z0-9._-]+$|^\.[A-Za-z0-9_-][A-Za-z0-9._-]*$|^(?:Makefile|Dockerfile)$"
+)
 
 
 @dataclass
 class Attribution:
-    """一次归因的结论与依据；``failed_tests`` 与 ``packages`` 供状态文件追溯。"""
+    """一次归因的结论与依据；``failed_tests``、``packages`` 与 ``recomputed_paths`` 供状态文件追溯。"""
 
     classification: str
     reason: str
     failed_tests: list[str] = field(default_factory=list)
     packages: list[str] = field(default_factory=list)
+    recomputed_paths: list[dict[str, Any]] = field(default_factory=list)
+    evidence: dict[str, Any] = field(default_factory=dict)
 
     def as_detail(self) -> dict[str, Any]:
-        return {"failed_tests": self.failed_tests, "packages": self.packages}
+        detail: dict[str, Any] = {"failed_tests": self.failed_tests, "packages": self.packages}
+        if self.recomputed_paths:
+            detail["recomputed_paths"] = self.recomputed_paths
+        if self.evidence:
+            detail["evidence"] = self.evidence
+        return detail
 
 
 def _functional(reason: str, **kwargs: Any) -> Attribution:
     return Attribution(CLASS_FUNCTIONAL, reason, **kwargs)
+
+
+def _extract_candidate_path(text: str) -> str | None:
+    """从冻结失败信息中提取候选仓库相对路径（用于只读复算）；提不出返回 None。"""
+
+    match = _PATH_EQ_RE.search(text)
+    if match is not None:
+        candidate = match.group(1).strip()
+        if _PLAUSIBLE_PATH_RE.fullmatch(candidate):
+            return candidate
+    match = _COLON_PATH_RE.search(text)
+    if match is not None:
+        candidate = match.group(1).strip()
+        if _PLAUSIBLE_PATH_RE.fullmatch(candidate):
+            return candidate
+    return None
+
+
+def _recompute_frozen_drift(
+    repository_root: Path,
+    entries_with_paths: list[tuple[str, str, str, str | None, str | None]],
+) -> tuple[list[dict[str, Any]], str | None]:
+    """复用 ``freeze.load_frozen_edges`` 逐项复算候选路径的登记前序摘要、当前摘要与来源收据。
+
+    任何一条记录无法精确复算为“已登记冻结路径的普通内容漂移”（例如路径不在冻结台账中、文件缺失、
+    文件摘要与已登记摘要完全相同说明不是普通漂移、或日志里声明的 got 与候选实际摘要不一致），
+    一律返回阻断理由。
+    """
+
+    try:
+        _edges, registered, receipts = load_frozen_edges(repository_root)
+    except (OSError, UpstreamMergeError) as error:
+        return [], f"无法加载冻结边台账进行逐项复算：{error}"
+
+    recomputed: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for test_name, source, text, got_sha, want_sha in entries_with_paths:
+        rel_path = _extract_candidate_path(text)
+        if rel_path is None:
+            return [], (
+                f"失败用例 {test_name}（{source}）未给出可逐项复算的精确冻结路径，"
+                "无法证明属于纯普通摘要漂移"
+            )
+        if rel_path not in registered:
+            return [], f"失败用例 {test_name} 提及路径 {rel_path} 不在冻结台账已登记路径集合中"
+        target = repository_root / Path(*rel_path.split("/"))
+        if target.is_symlink() or not target.is_file():
+            return [], f"失败用例 {test_name} 提及的冻结路径在候选中不存在或非常规文件：{rel_path}"
+        current_sha = sha256_file(target)
+        prior_digests = sorted(registered[rel_path])
+        if got_sha is not None and got_sha != current_sha:
+            return [], (
+                f"失败用例 {test_name} 报告的 {rel_path} 摘要 got={got_sha[:12]} "
+                f"与候选实际摘要 {current_sha[:12]} 不一致（疑似错绑或陈旧日志）"
+            )
+        if want_sha is not None and want_sha not in registered[rel_path]:
+            return [], (
+                f"失败用例 {test_name} 报告的 {rel_path} 期望摘要 want={want_sha[:12]} "
+                "不在冻结台账已登记摘要集合中"
+            )
+        if current_sha in registered[rel_path]:
+            return [], (
+                f"失败用例 {test_name} 提及路径 {rel_path} 的当前摘要 {current_sha[:12]} "
+                "已在冻结台账登记集合中，失败原因不是普通文件漂移（疑似提交错绑或结构/合同错误）"
+            )
+        source_receipts = sorted(receipts.get(rel_path, set()))
+        if not source_receipts:
+            return [], f"冻结路径 {rel_path} 缺少来源收据，无法证明普通漂移归属"
+        key = (test_name, rel_path)
+        if key not in seen:
+            seen.add(key)
+            recomputed.append(
+                {
+                    "test": test_name,
+                    "source": source,
+                    "path": rel_path,
+                    "registered_prior_sha256s": prior_digests,
+                    "current_sha256": current_sha,
+                    "source_receipts": source_receipts,
+                }
+            )
+    return recomputed, None
+
+
+def _validate_evidence_envelope(evidence: dict[str, Any] | None) -> str | None:
+    """校验传入的执行留证：不能截断、不能缺真实退出码、不能有信号或超时、不能有错绑字段。"""
+
+    if evidence is None:
+        return None
+    if evidence.get("truncated") is True:
+        return "测试输出已被截断，无法证明无混合功能失败"
+    if evidence.get("signal") or evidence.get("timed_out"):
+        return "底层进程被信号终止或超时，禁止按待台账闭合放行"
+    real_exit = evidence.get("underlying_exit_code")
+    if real_exit is not None:
+        if type(real_exit) is not int or real_exit == 0:
+            return f"底层真实退出码异常（{real_exit!r}），与失败结论矛盾"
+    expected_commit = evidence.get("expected_commit")
+    actual_commit = evidence.get("commit")
+    if expected_commit and actual_commit and expected_commit != actual_commit:
+        return f"证据提交绑定不一致：{actual_commit[:12]} != {expected_commit[:12]}"
+    expected_tree = evidence.get("expected_tree")
+    actual_tree = evidence.get("tree")
+    if expected_tree and actual_tree and expected_tree != actual_tree:
+        return f"证据树绑定不一致：{actual_tree[:12]} != {expected_tree[:12]}"
+    return None
 
 
 @dataclass
@@ -160,46 +298,203 @@ def _whitelisted_failure(message: list[str], package: str) -> str | None:
     return None
 
 
-def classify_go_test_output(text: str) -> Attribution:
-    """对一段 go test 输出做保守归因：全部失败都命中冻结摘要类白名单才记 frozen_digest_pending_ledger。"""
+def classify_go_test_output(
+    text: str,
+    *,
+    repository_root: Path | None = None,
+    evidence: dict[str, Any] | None = None,
+    require_extra_packages_passed: tuple[str, ...] = (),
+) -> Attribution:
+    """对一段 go test 输出做保守归因：全部失败命中白名单且（传入仓库根时）全部可逐项复算冻结边才记 pending。
 
+    * ``repository_root``：给出时强制复用 ``freeze.load_frozen_edges`` 逐项复算候选路径、已登记前序摘要、
+      候选当前摘要与来源收据；任何一项不能复算为普通内容漂移即判 functional 阻断。
+    * ``evidence``：底层执行留证（完整 stdout/stderr 摘要、真实退出码、截断标志、C/T 绑定等），
+      出现截断、信号、超时、错绑或退出码矛盾一律阻断。
+    * ``require_extra_packages_passed``：要求输出中这些包必须独立出现 ``ok`` 结果行（如出站规格线的额外 8 个命令包）。
+    """
+
+    envelope_problem = _validate_evidence_envelope(evidence)
+    if envelope_problem is not None:
+        return _functional(envelope_problem, evidence=dict(evidence or {}))
     if not text.strip():
-        return _functional("go test 输出为空，无法归因")
+        return _functional("go test 输出为空，无法归因", evidence=dict(evidence or {}))
     segments, leftover = parse_go_test_output(text)
     failing = [segment for segment in segments if segment.verdict == "FAIL"]
     if not failing:
-        return _functional("没有从 go test 输出里解析出失败的包（输出不完整或不是 go test 的格式）")
+        return _functional(
+            "没有从 go test 输出里解析出失败的包（输出不完整或不是 go test 的格式）",
+            evidence=dict(evidence or {}),
+        )
     if _CRASH_MARKER_RE.search("\n".join(leftover)):
-        return _functional("go test 输出的包结果行之外出现 panic、信号、超时或编译错误迹象")
+        return _functional(
+            "go test 输出的包结果行之外出现 panic、信号、超时或编译错误迹象",
+            evidence=dict(evidence or {}),
+        )
+    # 若要求额外命令包独立通过，必须逐包在 ok 段落里核实，不能缺失、跳过或失败。
+    if require_extra_packages_passed:
+        passed_rel = {
+            _relative_package(seg.package)
+            for seg in segments
+            if seg.verdict == "ok" and _relative_package(seg.package) is not None
+        }
+        missing_extra = [pkg for pkg in require_extra_packages_passed if pkg not in passed_rel]
+        if missing_extra:
+            return _functional(
+                f"额外必需命令包未独立通过：{', '.join(missing_extra)}",
+                evidence=dict(evidence or {}),
+            )
+
     failed_tests: list[str] = []
     packages: list[str] = []
+    entries_for_recompute: list[tuple[str, str, str, str | None, str | None]] = []
     for segment in failing:
         relative = _relative_package(segment.package)
         packages.append(relative or segment.package)
         if "[build failed]" in segment.rest or "[setup failed]" in segment.rest:
-            return _functional(f"包 {segment.package} 编译或装配失败", packages=packages)
+            return _functional(f"包 {segment.package} 编译或装配失败", packages=packages, evidence=dict(evidence or {}))
         if _CRASH_MARKER_RE.search("\n".join(segment.lines)):
-            return _functional(f"包 {segment.package} 的输出里有 panic、信号、超时或编译错误迹象", packages=packages)
+            return _functional(
+                f"包 {segment.package} 的输出里有 panic、信号、超时或编译错误迹象",
+                packages=packages,
+                evidence=dict(evidence or {}),
+            )
         if relative not in FROZEN_TEST_PACKAGES:
             return _functional(
-                f"包 {segment.package} 不在冻结测试所在的包 {list(FROZEN_TEST_PACKAGES)} 里", packages=packages
+                f"包 {segment.package} 不在冻结测试所在的包 {list(FROZEN_TEST_PACKAGES)} 里",
+                packages=packages,
+                evidence=dict(evidence or {}),
             )
         if not segment.failures:
-            return _functional(f"包 {segment.package} 失败，但没有解析出顶层失败用例", packages=packages)
+            return _functional(
+                f"包 {segment.package} 失败，但没有解析出顶层失败用例",
+                packages=packages,
+                evidence=dict(evidence or {}),
+            )
         for name, message in segment.failures:
             problem = _whitelisted_failure(message, relative)
             if problem is not None:
-                return _functional(f"失败用例 {name}：{problem}", failed_tests=failed_tests + [name], packages=packages)
+                return _functional(
+                    f"失败用例 {name}：{problem}",
+                    failed_tests=failed_tests + [name],
+                    packages=packages,
+                    evidence=dict(evidence or {}),
+                )
             failed_tests.append(name)
+            for file_name, entry_text in _message_entries(message):
+                got_match = _GOT_SHA_RE.search(entry_text)
+                want_match = _WANT_SHA_RE.search(entry_text)
+                entries_for_recompute.append(
+                    (
+                        name,
+                        f"{relative}/{file_name}",
+                        entry_text,
+                        got_match.group(1) if got_match else None,
+                        want_match.group(1) if want_match else None,
+                    )
+                )
+
+    recomputed: list[dict[str, Any]] = []
+    if repository_root is not None:
+        recomputed, recompute_error = _recompute_frozen_drift(repository_root, entries_for_recompute)
+        if recompute_error is not None:
+            return _functional(
+                recompute_error,
+                failed_tests=failed_tests,
+                packages=packages,
+                evidence=dict(evidence or {}),
+            )
+
     return Attribution(
         CLASS_FROZEN_PENDING,
         f"{len(failed_tests)} 个失败用例全部命中冻结摘要类白名单（待台账闭合）：包 {', '.join(packages)}",
         failed_tests=failed_tests,
         packages=packages,
+        recomputed_paths=recomputed,
+        evidence=dict(evidence or {}),
     )
 
 
-def classify_egress_spec_summary(summary_path: Path) -> Attribution:
+def _read_egress_unit_evidence(unit: dict[str, Any]) -> tuple[str, dict[str, Any], str | None]:
+    """读取出站规格单元的完整输出与底层旁路留证（stdout/stderr/真实退出码/截断状态）。"""
+
+    evidence: dict[str, Any] = {
+        "unit_id": unit.get("unit_id"),
+        "wrapper_exit_code": unit.get("exit_code"),
+        "signal": unit.get("signal"),
+        "timed_out": unit.get("timed_out"),
+        "log": unit.get("log"),
+        "truncated": False,
+    }
+    sidecar_raw = unit.get("sidecar")
+    sidecar_path: Path | None = None
+    if isinstance(sidecar_raw, dict) and isinstance(sidecar_raw.get("path"), str):
+        sidecar_path = Path(sidecar_raw["path"])
+    elif isinstance(sidecar_raw, str) and sidecar_raw:
+        sidecar_path = Path(sidecar_raw)
+    elif isinstance(unit.get("log"), str) and unit["log"]:
+        log_path = Path(unit["log"])
+        candidate = log_path.parent.parent / "units" / (log_path.name.removesuffix(".log") + ".sidecar.json")
+        if candidate.is_file():
+            sidecar_path = candidate
+
+    if sidecar_path is not None and sidecar_path.is_file():
+        try:
+            payload = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            return "", evidence, f"单元 {unit.get('unit_id')} 的旁路留证不可读（{error}）"
+        if not isinstance(payload, dict):
+            return "", evidence, f"单元 {unit.get('unit_id')} 的旁路留证格式非法"
+        evidence["sidecar_path"] = str(sidecar_path)
+        evidence["underlying_exit_code"] = payload.get("exit_code")
+        evidence["command"] = payload.get("command")
+        evidence["packages"] = payload.get("packages")
+        evidence["tags"] = payload.get("tags")
+        evidence["goflags"] = payload.get("goflags")
+        evidence["toolchain"] = payload.get("toolchain")
+        evidence["offline"] = payload.get("offline")
+        evidence["commit"] = payload.get("commit")
+        evidence["tree"] = payload.get("tree")
+        evidence["truncated"] = bool(payload.get("truncated", False))
+        stdout_info = payload.get("stdout") or {}
+        stderr_info = payload.get("stderr") or {}
+        parts: list[str] = []
+        for stream_name, info in (("stdout", stdout_info), ("stderr", stderr_info)):
+            if not isinstance(info, dict) or not isinstance(info.get("path"), str):
+                return "", evidence, f"单元 {unit.get('unit_id')} 的旁路留证缺少完整 {stream_name} 路径"
+            stream_path = Path(info["path"])
+            try:
+                raw_bytes = stream_path.read_bytes()
+            except OSError as error:
+                return "", evidence, f"单元 {unit.get('unit_id')} 的 {stream_name} 文件不可读（{error}）"
+            expected_sha = info.get("sha256")
+            actual_sha = sha256_bytes(raw_bytes)
+            if expected_sha and actual_sha != expected_sha:
+                return "", evidence, f"单元 {unit.get('unit_id')} 的 {stream_name} 摘要不一致（疑似被截断或篡改）"
+            evidence[f"{stream_name}_path"] = str(stream_path)
+            evidence[f"{stream_name}_sha256"] = actual_sha
+            evidence[f"{stream_name}_bytes"] = len(raw_bytes)
+            parts.append(raw_bytes.decode("utf-8", errors="replace"))
+        return "\n".join(parts), evidence, None
+
+    try:
+        log_path = Path(unit["log"])
+        raw = log_path.read_bytes()
+    except (OSError, KeyError, TypeError) as error:
+        return "", evidence, f"单元 {unit.get('unit_id')} 的日志不可读（{error}）"
+    evidence["log_sha256"] = sha256_bytes(raw)
+    evidence["log_bytes"] = len(raw)
+    return raw.decode("utf-8", errors="replace"), evidence, None
+
+
+def classify_egress_spec_summary(
+    summary_path: Path,
+    *,
+    repository_root: Path | None = None,
+    expected_commit: str | None = None,
+    expected_tree: str | None = None,
+    require_extra_packages_passed: bool = False,
+) -> Attribution:
     """出站规格线（统一调度执行器汇总 ``summary.json``）的归因：只认 ``egress-spec-go-test`` 一个单元。"""
 
     try:
@@ -221,13 +516,24 @@ def classify_egress_spec_summary(summary_path: Path) -> Attribution:
     if others:
         return _functional(f"失败单元里有不属于冻结摘要类白名单 {list(EGRESS_SPEC_FROZEN_UNITS)} 的：{others}", packages=names)
     combined: list[str] = []
+    collected_evidence: dict[str, Any] = {}
     for unit in failed:
         if unit.get("signal") or unit.get("timed_out"):
             return _functional(f"单元 {unit.get('unit_id')} 被信号终止或超时", packages=names)
-        try:
-            combined.append(Path(unit["log"]).read_text(encoding="utf-8", errors="replace"))
-        except (OSError, KeyError, TypeError) as error:
-            return _functional(f"单元 {unit.get('unit_id')} 的日志不可读（{error}）", packages=names)
-    result = classify_go_test_output("\n".join(combined))
+        text, unit_evidence, read_error = _read_egress_unit_evidence(unit)
+        if read_error is not None:
+            return _functional(read_error, packages=names, evidence=unit_evidence)
+        if expected_commit:
+            unit_evidence["expected_commit"] = expected_commit
+        if expected_tree:
+            unit_evidence["expected_tree"] = expected_tree
+        collected_evidence = unit_evidence
+        combined.append(text)
+    result = classify_go_test_output(
+        "\n".join(combined),
+        repository_root=repository_root,
+        evidence=collected_evidence,
+        require_extra_packages_passed=EGRESS_SPEC_EXTRA_COMMAND_PACKAGES if require_extra_packages_passed else (),
+    )
     result.packages = result.packages or names
     return result

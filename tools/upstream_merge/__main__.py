@@ -15,7 +15,9 @@ from .baseline import seal_baseline_acceptance, validate_baseline_acceptance
 from .contracts import create_plan, load_plan
 from .disposition_draft import DISPOSITION_PURPOSES, draft_candidate_disposition, parse_campaigns
 from .errors import UpstreamMergeError
+from .fast_lane import verify_preflight_delegation
 from .freeze import generate_freeze_successor
+from .trial_retirements import verify_candidate_sink_delta
 from .gate_guard import (
     attempt_status,
     candidate_secret_scan_from_request,
@@ -453,10 +455,34 @@ def build_parser() -> argparse.ArgumentParser:
 
     ci_cleanup = commands.add_parser(
         "ci-cleanup",
-        help="U-6 之后删除临时 CI 分支 upstream-merge/<plan_id>",
+        help="U-6 之后删除临时 CI 分支 upstream-merge/<plan_id>（须核验创建记录、finalize/replay 证据及远端 SHA 无漂移）",
     )
     _add_plan(ci_cleanup)
     ci_cleanup.add_argument("--remote", default="origin", help="远端；默认 origin")
+    ci_cleanup.add_argument(
+        "--replay-report",
+        type=_absolute,
+        help="U-6 replay 输出 JSON 绝对路径（省略时查找 evidence/u6/replay-result.json）",
+    )
+
+    verify_delegation = commands.add_parser(
+        "verify-preflight-delegation",
+        help="U-0 前强制核验预检 delegated official-egress-tests 与同 C/T 快线 egress-spec:egress-spec-go-test 的等价性",
+    )
+    _add_repository(verify_delegation)
+    verify_delegation.add_argument("--preflight", required=True, type=_absolute, help="预检报告 JSON 绝对路径")
+    verify_delegation.add_argument("--fast-status", required=True, type=_absolute, help="快线状态 JSON 绝对路径")
+
+    verify_delta = commands.add_parser(
+        "verify-candidate-sink-delta",
+        help="不依赖 [F,U] 双父的 F→最新 SourceCandidate 发送面精确差集与退役收据核验（供步骤 6 revision 复用）",
+    )
+    _add_repository(verify_delta)
+    verify_delta.add_argument("--fork-commit", required=True, help="合并前 fork 基点提交 SHA")
+    verify_delta.add_argument("--candidate-commit", required=True, help="待核验的最新候选提交 SHA")
+    verify_delta.add_argument("--fork-snapshot", required=True, type=_absolute, help="同轮 F 原始快照 JSON 绝对路径")
+    verify_delta.add_argument("--candidate-snapshot", required=True, type=_absolute, help="同轮候选原始快照 JSON 绝对路径")
+    verify_delta.add_argument("--check-result", required=True, type=_absolute, help="同轮候选 egress-scanner-check 解析结果 JSON 绝对路径")
 
     disposition_draft = commands.add_parser(
         "disposition-draft",
@@ -754,6 +780,22 @@ def execute(arguments: argparse.Namespace) -> dict[str, Any]:
             budget_seconds=arguments.go_budget_seconds,
             max_packages=arguments.max_go_packages,
         )
+    if command == "verify-preflight-delegation":
+        preflight_doc = expect_object(load_json(arguments.preflight, "preflight report"), "preflight report")
+        fast_doc = expect_object(load_json(arguments.fast_status, "fast status"), "fast status")
+        return verify_preflight_delegation(preflight_doc, fast_doc, repository_root=arguments.repository)
+    if command == "verify-candidate-sink-delta":
+        fork_snap = expect_object(load_json(arguments.fork_snapshot, "fork snapshot"), "fork snapshot")
+        cand_snap = expect_object(load_json(arguments.candidate_snapshot, "candidate snapshot"), "candidate snapshot")
+        check_doc = expect_object(load_json(arguments.check_result, "check result"), "check result")
+        return verify_candidate_sink_delta(
+            arguments.repository,
+            arguments.fork_commit,
+            arguments.candidate_commit,
+            fork_snap,
+            cand_snap,
+            check_doc,
+        )
     if command == "identity-seal":
         draft = expect_object(load_json(arguments.input, "identity draft"), "identity draft")
         if "identity_sha256" in draft:
@@ -871,7 +913,7 @@ def execute(arguments: argparse.Namespace) -> dict[str, Any]:
             "identity_sha256": receipt["identity_sha256"],
         }
     if command == "ci-cleanup":
-        return delete_ci_branch(plan, remote=arguments.remote)
+        return delete_ci_branch(plan, remote=arguments.remote, replay_report=arguments.replay_report)
     if command == "disposition-draft":
         return draft_candidate_disposition(
             plan,

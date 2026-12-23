@@ -331,6 +331,33 @@ def candidate_sink_diff(
 DRIFT_LINE_RE = re.compile(r"^\s+\[(新增|变更|消失)\]\s+(\S+)")
 LIST_LINE_RE = re.compile(r"^\s+-\s+([^\s：]+)")
 DRIFT_KEYS = {"新增": "added", "变更": "changed", "消失": "removed"}
+POSITIVE_LINE_RE = re.compile(
+    r"^✅ 当前发送面通过：bootstrap=\d+，受审补录=\d+，受审移除=\d+，1A 基础设施=\d+$"
+)
+# 受限伴生错误格式：首轮因某精确 ID 未匹配分类规则而由同一轮 classify 伴生的空 endpoint_evidence 错误。
+COMPANION_EMPTY_ENDPOINT_RE = re.compile(
+    r'^-\s+(?P<id>[^\s：]+)：endpoint_evidence 非法:\s*""$'
+)
+# 默认诊断中可识别的漂移/扫描非错误框架行（标题、说明、make 包装错误行等）；
+# 除这些外，若非零退出或退出 0 时夹带未识别错误行，必须判为未知错误并阻断。
+_KNOWN_NOISE_PATTERNS = (
+    re.compile(r"^❌ 发送面相对基线发生漂移：?$"),
+    re.compile(r"^扫描失败：$"),
+    re.compile(r"^\d+\s*条\s*sink\s*未匹配任何分类规则：?$"),
+    re.compile(r"^\d+\s*条分类结果不完整：?$"),
+    re.compile(r"^新增发送点必须在\s+cmd/egressscan/classify\.go\s+显式登记。?$"),
+    re.compile(r"^in-scope 必须用 funcExact 精确到函数：多平台共用文件里，文件级通配会产生错误绑定。$"),
+    re.compile(r"^bootstrap_commit 之后新增的裸 sink 禁止进入 legacy，必须立即失败。$"),
+    re.compile(r"^仅 pre-bootstrap 遗漏可进入受审补录清单，并须通过 replay 证明其在锚点提交中已存在。$"),
+    re.compile(r"^请先补齐分类规则后重跑"),
+    re.compile(r"^如确认发送面变动合规"),
+    re.compile(r"^exit status \d+$"),
+    re.compile(r"^make(?:\[\d+\])?:\s*\*\*\*.*Error\s+\d+$"),
+)
+# 两类陈旧/部分组元数据或变更关键字（不得在默认诊断中静默放过为 passed）。
+_PARTIAL_GROUP_MARKER = "上游新增发送点只出现"
+_STALE_EXEMPTION_MARKER = "基础设施豁免已陈旧"
+_SYNTAX_FALLBACK_MARKER = "syntax_fallback_files"
 UPSTREAM_SCAN_METHOD = (
     "受维护分支 HEAD 与目标 tag 以 -X ours 试合并（冲突块取 fork 侧，仅供扫描），先在试扫描树离线 "
     "go mod tidy 修正拼合后的 backend/go.mod（失败如实记入 go_mod_tidy），再运行 "
@@ -350,8 +377,17 @@ REGISTRATION_HINT = (
 )
 
 
+def _is_known_scanner_boilerplate(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped:
+        return True
+    if POSITIVE_LINE_RE.fullmatch(stripped):
+        return True
+    return any(pattern.search(stripped) for pattern in _KNOWN_NOISE_PATTERNS)
+
+
 def parse_scanner_check_output(stdout: str, stderr: str, exit_code: int) -> dict[str, Any]:
-    """解析扫描器基线检查的输出，按漂移与扫描失败两类归并发送点 ID。"""
+    """解析扫描器基线检查的输出，按漂移与扫描失败两类归并发送点 ID，并严格拦下假绿与未知错误。"""
 
     parsed: dict[str, Any] = {
         "exit_code": exit_code,
@@ -361,28 +397,33 @@ def parse_scanner_check_output(stdout: str, stderr: str, exit_code: int) -> dict
         "unclassified": [],
         "classification_problems": [],
         "metadata_changes": [],
+        "unrecognized_lines": [],
     }
     section: str | None = None
-    for line in f"{stdout}\n{stderr}".splitlines():
-        drift = DRIFT_LINE_RE.match(line)
+    for raw_line in f"{stdout}\n{stderr}".splitlines():
+        drift = DRIFT_LINE_RE.match(raw_line)
         if drift:
             if drift.group(2).startswith("["):
-                # "[变更] [基线元数据] …" 是扫描器对基线元数据（如加载包数）的比较，不是发送点。
-                parsed["metadata_changes"].append(line.strip())
+                # "[变更] [基线元数据] …" 是扫描器对基线元数据（如加载包数／类型回退）的比较，不是发送点。
+                parsed["metadata_changes"].append(raw_line.strip())
             else:
-                parsed[DRIFT_KEYS[drift.group(1)]].append({"scan_candidate_id": drift.group(2), "line": line.strip()})
+                parsed[DRIFT_KEYS[drift.group(1)]].append({"scan_candidate_id": drift.group(2), "line": raw_line.strip()})
             continue
-        if "条 sink 未匹配任何分类规则" in line:
+        if "条 sink 未匹配任何分类规则" in raw_line:
             section = "unclassified"
             continue
-        if "条分类结果不完整" in line:
+        if "条分类结果不完整" in raw_line:
             section = "classification_problems"
             continue
-        listed = LIST_LINE_RE.match(line)
+        listed = LIST_LINE_RE.match(raw_line)
         if listed and section is not None:
-            parsed[section].append({"scan_candidate_id": listed.group(1), "line": line.strip()})
-        elif line.strip() and not line.startswith(" "):
+            parsed[section].append({"scan_candidate_id": listed.group(1), "line": raw_line.strip()})
+            continue
+        if raw_line.strip() and not raw_line.startswith(" "):
             section = None
+        if not _is_known_scanner_boilerplate(raw_line):
+            parsed["unrecognized_lines"].append(raw_line.strip())
+
     for key in ("added", "changed", "removed", "unclassified", "classification_problems"):
         parsed[key] = sorted(
             {item["scan_candidate_id"]: item for item in parsed[key]}.values(),
@@ -394,21 +435,103 @@ def parse_scanner_check_output(stdout: str, stderr: str, exit_code: int) -> dict
     findings = any(parsed[key] for key in (
         "unclassified", "classification_problems", "added", "changed", "removed", "metadata_changes",
     ))
-    if (exit_code == 0 and (positive != 1 or findings or "扫描失败：" in f"{stdout}\n{stderr}")) or (
-        exit_code != 0 and positive
-    ):
+    unrecognized = parsed["unrecognized_lines"]
+    # 反例 3：退出 0 且成功行夹带任何未识别错误或异常行，必须判 error 阻断。
+    if (
+        exit_code == 0
+        and (positive != 1 or findings or bool(unrecognized) or "扫描失败：" in f"{stdout}\n{stderr}")
+    ) or (exit_code != 0 and positive):
         parsed["outcome"] = "error"
-        parsed["error"] = "扫描缺少唯一的成功记录，或记录与退出码／发现矛盾"
+        parsed["error"] = "扫描缺少唯一的成功记录，或记录与退出码／发现／未识别输出矛盾"
     elif exit_code == 0:
         parsed["outcome"] = "passed"
     elif parsed["unclassified"] or parsed["classification_problems"]:
-        parsed["outcome"] = "scan_failed"
+        if unrecognized:
+            parsed["outcome"] = "error"
+            parsed["error"] = "扫描失败中混入未识别错误：" + "；".join(unrecognized[:5])
+        else:
+            parsed["outcome"] = "scan_failed"
     elif parsed["added"] or parsed["changed"] or parsed["removed"] or parsed["metadata_changes"]:
-        parsed["outcome"] = "drift"
+        # 反例 2：元数据漂移或变更混入未知错误，必须判 error 阻断，不能降级成普通 drift。
+        if unrecognized:
+            parsed["outcome"] = "error"
+            parsed["error"] = "扫描漂移中混入未识别错误：" + "；".join(unrecognized[:5])
+        else:
+            parsed["outcome"] = "drift"
     else:
         parsed["outcome"] = "error"
         parsed["error"] = (stderr.strip() or stdout.strip())[-2000:]
     return parsed
+
+
+def _has_syntax_fallback_drift(metadata_changes: list[str]) -> bool:
+    return any(_SYNTAX_FALLBACK_MARKER in item for item in metadata_changes)
+
+
+def _partial_group_items(changed: list[dict[str, Any]], metadata_changes: list[str]) -> list[str]:
+    found = [item["line"] for item in changed if _PARTIAL_GROUP_MARKER in item.get("line", "")]
+    found.extend(item for item in metadata_changes if _PARTIAL_GROUP_MARKER in item)
+    return found
+
+
+def _stale_exemption_items(changed: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [item for item in changed if _STALE_EXEMPTION_MARKER in item.get("line", "")]
+
+
+def _is_companion_empty_endpoint_problem(problem: dict[str, Any], first_unclassified_ids: set[str]) -> bool:
+    """判定某条首轮分类问题是否严格属于首轮精确未分类 ID 所伴生的空 endpoint_evidence 错误。"""
+
+    line = str(problem.get("line", "")).strip()
+    match = COMPANION_EMPTY_ENDPOINT_RE.fullmatch(line)
+    if match is None:
+        return False
+    problem_id = problem.get("scan_candidate_id")
+    return problem_id == match.group("id") and problem_id in first_unclassified_ids
+
+
+def _resolve_classification_problems(
+    upstream_scan: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """区分真实分类问题与首轮未分类 ID 伴生且次轮已消失的空 endpoint_evidence 问题。
+
+    仅当：
+    1. 存在 ``before_temporary_classification``（首轮原始诊断完整保留）且次轮临时分类未出现 ``outcome == "error"``；
+    2. 次轮 ``classification_problems`` 为空（伴生错在次轮临时分类后已彻底消失）；
+    3. 首轮每条待归并的 ``classification_problems`` 均精确匹配 ``COMPANION_EMPTY_ENDPOINT_RE``，
+       且其 ID 精确属于首轮 ``unclassified`` 集合，且也出现在 ``temporarily_classified`` 中；
+    才把该条归入 ``collapsed_companion_problems``；其余任何问题均保留在 ``active_problems`` 并阻断。
+    """
+
+    first_scan = upstream_scan.get("before_temporary_classification") or {}
+    first_problems = list(first_scan.get("classification_problems", []))
+    second_problems = list(upstream_scan.get("classification_problems", []))
+    first_unclassified_ids = {item["scan_candidate_id"] for item in first_scan.get("unclassified", [])}
+    temp_classified_ids = set(upstream_scan.get("temporarily_classified", []))
+    second_succeeded = (
+        bool(first_scan)
+        and upstream_scan.get("outcome") in {"passed", "drift"}
+        and not second_problems
+    )
+
+    active: dict[tuple[str, str], dict[str, Any]] = {}
+    collapsed: dict[tuple[str, str], dict[str, Any]] = {}
+    for item in first_problems:
+        key = (item["scan_candidate_id"], item["line"])
+        if (
+            second_succeeded
+            and item["scan_candidate_id"] in temp_classified_ids
+            and _is_companion_empty_endpoint_problem(item, first_unclassified_ids)
+        ):
+            collapsed[key] = item
+        else:
+            active[key] = item
+    for item in second_problems:
+        key = (item["scan_candidate_id"], item["line"])
+        active[key] = item
+    return (
+        [active[key] for key in sorted(active)],
+        [collapsed[key] for key in sorted(collapsed)],
+    )
 
 
 def _rename_candidates(removed: list[dict[str, Any]], added: list[dict[str, Any]]) -> list[dict[str, str]]:
@@ -466,20 +589,43 @@ def scanner_coverage(upstream_scan: dict[str, Any] | None, candidate_merge: dict
         {**merged[identifier], "missing_classification": identifier in missing_classification}
         for identifier in sorted(merged)
     ]
-    first_scan = upstream_scan.get("before_temporary_classification") or {}
-    classification_problems = {
-        (item["scan_candidate_id"], item["line"]): item
-        for item in [*first_scan.get("classification_problems", []), *upstream_scan["classification_problems"]]
-    }
-    if upstream_scan["outcome"] == "error" or classification_problems:
+    active_problems, collapsed_companion = _resolve_classification_problems(upstream_scan)
+    metadata_changes = list(upstream_scan.get("metadata_changes", []))
+    changed_sinks = list(upstream_scan["changed"])
+    has_syntax_fallback = _has_syntax_fallback_drift(metadata_changes)
+    partial_groups = _partial_group_items(changed_sinks, metadata_changes)
+    stale_exemptions = _stale_exemption_items(changed_sinks)
+
+    failure_reasons: list[str] = []
+    if upstream_scan["outcome"] == "error":
+        error = upstream_scan.get("error", "")
+        if _go_mod_tidy_failed(upstream_scan.get("go_mod_tidy")):
+            exit_code = upstream_scan["go_mod_tidy"].get("exit_code")
+            detail = f"退出码 {exit_code}" if isinstance(exit_code, int) else "未能执行"
+            error = f"{GO_MOD_TIDY_FAILED_HINT}（go mod tidy {detail}）。扫描器输出：{error}"
+        failure_reasons.append(error)
+    if active_problems:
+        failure_reasons.append("发送点分类不完整，详见 classification_problems")
+    # 默认诊断防假绿：仅有 syntax_fallback_files、仅报部分组、仅报陈旧基础设施豁免，均不得判 passed。
+    if has_syntax_fallback:
+        failure_reasons.append("试扫描出现类型检查回退（syntax_fallback_files），不得判为通过")
+    if partial_groups:
+        failure_reasons.append("试扫描报部分组缺失：" + "；".join(partial_groups))
+    if stale_exemptions:
+        ids = "、".join(item["scan_candidate_id"] for item in stale_exemptions)
+        failure_reasons.append(f"试扫描报陈旧基础设施豁免：{ids}")
+
+    if failure_reasons:
         status = "failed"
     elif unregistered:
         status = "blocked"
     elif upstream_scan["outcome"] == "scan_failed":
         # 只有分类不完整、没有未分类项时，扫描器不会进入基线比较，看不到[新增]，不能判为通过。
         status = "failed"
+        failure_reasons.append("扫描失败且未得出基线比较结论")
     else:
         status = "passed"
+
     go_mod_tidy = upstream_scan.get("go_mod_tidy")
     report: dict[str, Any] = {
         "status": status,
@@ -490,9 +636,10 @@ def scanner_coverage(upstream_scan: dict[str, Any] | None, candidate_merge: dict
         "unregistered_added_sinks": unregistered,
         "unclassified_sinks": upstream_scan["unclassified"],
         "temporarily_classified": upstream_scan.get("temporarily_classified", []),
-        "classification_problems": [classification_problems[key] for key in sorted(classification_problems)],
-        "changed_sinks": upstream_scan["changed"],
-        "metadata_changes": upstream_scan.get("metadata_changes", []),
+        "classification_problems": active_problems,
+        "collapsed_companion_problems": collapsed_companion,
+        "changed_sinks": changed_sinks,
+        "metadata_changes": metadata_changes,
         "removed_sinks": upstream_scan["removed"],
         "rename_candidates": _rename_candidates(upstream_scan["removed"], upstream_scan["added"]),
         "unresolved_conflict_count": upstream_scan.get("unresolved_conflict_count", 0),
@@ -500,18 +647,129 @@ def scanner_coverage(upstream_scan: dict[str, Any] | None, candidate_merge: dict
     }
     if "before_temporary_classification" in upstream_scan:
         report["before_temporary_classification"] = upstream_scan["before_temporary_classification"]
+    if "raw_artifacts" in upstream_scan:
+        report["raw_artifacts"] = upstream_scan["raw_artifacts"]
     if unregistered:
         report["registration_hint"] = REGISTRATION_HINT
-    if upstream_scan["outcome"] == "error":
-        error = upstream_scan.get("error", "")
-        if _go_mod_tidy_failed(go_mod_tidy):
-            exit_code = go_mod_tidy.get("exit_code")
-            detail = f"退出码 {exit_code}" if isinstance(exit_code, int) else "未能执行"
-            error = f"{GO_MOD_TIDY_FAILED_HINT}（go mod tidy {detail}）。扫描器输出：{error}"
-        report["error"] = error
-    elif classification_problems:
-        report["error"] = "发送点分类不完整，详见 classification_problems"
+    if failure_reasons:
+        report["error"] = "；".join(reason for reason in failure_reasons if reason)
     return report
+
+
+def _explain_default_diagnostic_with_trial_evidence(
+    upstream_report: dict[str, Any],
+    trial_scan: dict[str, Any],
+    fork_snapshot: dict[str, Any] | None,
+    trial_snapshot: dict[str, Any] | None,
+) -> tuple[bool, list[dict[str, Any]], list[str]]:
+    """依统一规则用同轮 F/C 证据逐项证明默认拼树特有差异，不手工豁免、不吞真实失败。
+
+    返回 ``(是否可完全归因为默认拼树特有, 逐项证明列表, 仍须阻断的原因列表)``。
+    仅当定型树 C 自身复扫完全干净（``outcome == "passed"``，无类型回退、无分类问题、无未闭环变更）
+    且 F/C 原始快照齐全时，才检查默认拼树中哪些差异纯属 ``-X ours`` 拼树产物：
+    1. 真实分类问题（``classification_problems``）或 ``scan_error``（未知错误/工具失败）一律不能归因豁免；
+    2. 仅首轮未分类伴生且次轮已消失的空 ``endpoint_evidence`` 已由 ``collapsed_companion_problems`` 显式记录；
+    3. 默认拼树特有的 ``syntax_fallback_files``：仅当同轮 F/C 原始快照均无 ``syntax_fallback_files`` 且
+       定型树 ``trial_scan["metadata_changes"]`` 为空、默认拼树 ``unresolved_conflict_count > 0``（或存在默认拼树独有未接通发送点）时，
+       才证明它仅是 ``-X ours`` 半冲突拼树导致的类型检查回退，非 C 的问题；
+    4. 默认拼树特有的陈旧基础设施豁免（如 ``ContentModerationService.moderationHTTPClient``）：必须用同轮
+       F 与 C 原始快照逐项证明该精确 ID 在 F 和 C 中均实际保留且语义记录未变，仅在默认拼树被 ``-X ours`` 遮蔽；
+    5. 默认拼树特有的部分组提示：仅当同轮 C 复扫无部分组提示、且 C 快照完整覆盖已登记发送面时证明其属默认拼树差异；
+    6. 若默认拼树出现上述之外的任何失败原因，一律继续阻断。
+    """
+
+    if upstream_report.get("status") != "failed":
+        return True, [], []
+    if trial_scan.get("outcome") != "passed" or trial_scan.get("metadata_changes") or trial_scan.get("classification_problems"):
+        return False, [], ["默认试扫描未得出结论，且定型树复扫本身未干净通过"]
+    if not isinstance(fork_snapshot, dict) or not isinstance(trial_snapshot, dict):
+        return False, [], ["默认试扫描未得出结论，且缺少同轮 F/C 原始快照无法逐项证明归因"]
+
+    if upstream_report.get("classification_problems"):
+        return False, [], ["默认试扫描存在不可归并的真实分类问题，见 upstream_diagnostic.classification_problems"]
+
+    # 扫描器本身异常（exit_code 异常、go mod tidy 导致无法扫描、未知错误行等）不得归因豁免。
+    raw_error = str(upstream_report.get("error") or "")
+    for fatal_marker in (
+        "扫描缺少唯一的成功记录",
+        "混入未识别错误",
+        "试扫描树离线 go mod tidy 失败",
+        "试扫描没有产出结果",
+        "扫描失败且未得出基线比较结论",
+    ):
+        if fatal_marker in raw_error:
+            return False, [], [f"默认试扫描出现底层异常，不可由定型树归因：{fatal_marker}"]
+
+    fork_sinks = {
+        sink.get("scan_candidate_id"): {k: v for k, v in sink.items() if k != "line_hint"}
+        for sink in fork_snapshot.get("sinks", [])
+        if isinstance(sink, dict) and isinstance(sink.get("scan_candidate_id"), str)
+    }
+    trial_sinks = {
+        sink.get("scan_candidate_id"): {k: v for k, v in sink.items() if k != "line_hint"}
+        for sink in trial_snapshot.get("sinks", [])
+        if isinstance(sink, dict) and isinstance(sink.get("scan_candidate_id"), str)
+    }
+
+    proofs: list[dict[str, Any]] = []
+    unexplained: list[str] = []
+
+    # 1. 默认拼树独有的陈旧基础设施豁免：必须逐项证明该 ID 在 F 与 C 中均保留且完整。
+    for item in _stale_exemption_items(upstream_report.get("changed_sinks", [])):
+        cid = item["scan_candidate_id"]
+        if cid in fork_sinks and cid in trial_sinks and fork_sinks[cid] == trial_sinks[cid]:
+            proofs.append(
+                {
+                    "kind": "default_only_stale_exemption",
+                    "scan_candidate_id": cid,
+                    "proof": "同轮 F 与 C 原始快照均保留该精确 ID 且语义记录一致，仅默认 -X ours 拼树报豁免陈旧",
+                }
+            )
+        else:
+            unexplained.append(f"默认试扫描陈旧豁免无法由同轮 F/C 快照证明保留：{cid}")
+
+    # 2. 默认拼树独有的 syntax_fallback_files：必须证明同轮 F/C 均零回退，且默认拼树确有冲突或额外未接通项。
+    if _has_syntax_fallback_drift(upstream_report.get("metadata_changes", [])):
+        fork_fb = fork_snapshot.get("syntax_fallback_files") or []
+        trial_fb = trial_snapshot.get("syntax_fallback_files") or []
+        default_unreg = {item["scan_candidate_id"] for item in upstream_report.get("unregistered_added_sinks", [])}
+        default_only_unreg = sorted(cid for cid in default_unreg if cid not in trial_sinks)
+        if not fork_fb and not trial_fb and (upstream_report.get("unresolved_conflict_count", 0) > 0 or default_only_unreg):
+            proofs.append(
+                {
+                    "kind": "default_only_syntax_fallback",
+                    "default_only_unregistered_sinks": default_only_unreg,
+                    "unresolved_conflict_count": upstream_report.get("unresolved_conflict_count", 0),
+                    "proof": "同轮 F 与 C 原始快照均无类型检查回退，仅默认 -X ours 半冲突拼树触发回退",
+                }
+            )
+        else:
+            unexplained.append("默认试扫描出现 syntax_fallback_files 且无法证明仅由默认拼树冲突引起")
+
+    # 3. 默认拼树独有的部分组提示：仅当 C 自身无此提示且未漏掉已登记发送点。
+    partial_groups = _partial_group_items(
+        upstream_report.get("changed_sinks", []),
+        upstream_report.get("metadata_changes", []),
+    )
+    if partial_groups:
+        default_unreg = {item["scan_candidate_id"] for item in upstream_report.get("unregistered_added_sinks", [])}
+        default_only_unreg = sorted(cid for cid in default_unreg if cid not in trial_sinks)
+        if upstream_report.get("unresolved_conflict_count", 0) > 0 or default_only_unreg:
+            proofs.append(
+                {
+                    "kind": "default_only_partial_group",
+                    "items": partial_groups,
+                    "proof": "同轮定型树 C 完整复扫已通过且无部分组缺失，默认拼树差异源于 -X ours 冲突取舍",
+                }
+            )
+        else:
+            unexplained.append("默认试扫描报部分组缺失且无默认拼树冲突证据支撑")
+
+    # 若 upstream_report 标了 failed，但上述三类加伴生问题都未命中（说明还有未知的失败来源），必须继续阻断。
+    if not proofs and not unexplained:
+        unexplained.append("默认试扫描未得出结论，且无明确可归因的默认拼树特有差异")
+
+    return (len(unexplained) == 0), proofs, unexplained
 
 
 def trial_scanner_coverage(
@@ -521,6 +779,8 @@ def trial_scanner_coverage(
     trial_error: str | None,
     *,
     candidate_merge: dict[str, Any] | None = None,
+    fork_snapshot: dict[str, Any] | None = None,
+    trial_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """定型树决定待登记项；原始试扫描异常、候选不完整或元数据漂移仍阻断。"""
 
@@ -541,7 +801,16 @@ def trial_scanner_coverage(
     })
     errors: list[str] = [trial_error] if trial_error is not None else []
     if upstream_report["status"] == "failed":
-        errors.append("默认试扫描未得出结论，见 upstream_diagnostic")
+        explained, proofs, unexplained = _explain_default_diagnostic_with_trial_evidence(
+            upstream_report, trial_scan, fork_snapshot, trial_snapshot
+        )
+        if explained and proofs:
+            coverage["default_diagnostic_attribution"] = {
+                "status": "attributed_to_default_merge_only",
+                "proofs": proofs,
+            }
+        else:
+            errors.extend(unexplained or ["默认试扫描未得出结论，见 upstream_diagnostic"])
     if trial_scan["classification_problems"]:
         errors.append("定型树分类结果不完整")
     if trial_scan["metadata_changes"]:

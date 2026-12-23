@@ -108,7 +108,8 @@ func readClaudeFWHThirdPartyStrictTransition(
 	return receipt, raw, nil
 }
 
-func validateClaudeFWHThirdPartyStrictSource(
+// validateClaudeFWHThirdPartyStrictSourceStructure 校验 source transition 顶层事实与条目静态结构，不读取工作树源码文件。
+func validateClaudeFWHThirdPartyStrictSourceStructure(
 	receipt claudeFWHThirdPartyStrictTransitionReceipt,
 	raw []byte,
 ) error {
@@ -124,10 +125,21 @@ func validateClaudeFWHThirdPartyStrictSource(
 		}) || len(receipt.Transitions) != 9 || receipt.Result != "passed" {
 		return errors.New("Claude FW-H 第三方 strict source transition 顶层事实非法")
 	}
-	return validateClaudeFWHThirdPartyStrictTransitionEntries(receipt.Transitions)
+	return validateClaudeFWHThirdPartyStrictTransitionEntriesStructure(receipt.Transitions)
 }
 
-func validateClaudeFWHThirdPartyStrictTest(
+func validateClaudeFWHThirdPartyStrictSource(
+	receipt claudeFWHThirdPartyStrictTransitionReceipt,
+	raw []byte,
+) error {
+	if err := validateClaudeFWHThirdPartyStrictSourceStructure(receipt, raw); err != nil {
+		return err
+	}
+	return validateClaudeFWHThirdPartyStrictTransitionEntriesCurrentDigests(receipt.Transitions)
+}
+
+// validateClaudeFWHThirdPartyStrictTestStructure 校验 test transition 顶层事实与条目静态结构，不读取工作树源码文件。
+func validateClaudeFWHThirdPartyStrictTestStructure(
 	receipt claudeFWHThirdPartyStrictTransitionReceipt,
 	raw []byte,
 ) error {
@@ -144,10 +156,21 @@ func validateClaudeFWHThirdPartyStrictTest(
 		receipt.Result != "passed" {
 		return errors.New("Claude FW-H 第三方 strict test transition 顶层事实非法")
 	}
-	return validateClaudeFWHThirdPartyStrictTransitionEntries(receipt.Transitions)
+	return validateClaudeFWHThirdPartyStrictTransitionEntriesStructure(receipt.Transitions)
 }
 
-func validateClaudeFWHThirdPartyStrictTransitionEntries(
+func validateClaudeFWHThirdPartyStrictTest(
+	receipt claudeFWHThirdPartyStrictTransitionReceipt,
+	raw []byte,
+) error {
+	if err := validateClaudeFWHThirdPartyStrictTestStructure(receipt, raw); err != nil {
+		return err
+	}
+	return validateClaudeFWHThirdPartyStrictTransitionEntriesCurrentDigests(receipt.Transitions)
+}
+
+// validateClaudeFWHThirdPartyStrictTransitionEntriesStructure 校验 transition 条目完整性与路径排序去重，不读取工作树源码文件。
+func validateClaudeFWHThirdPartyStrictTransitionEntriesStructure(
 	transitions []changeset4SourceTransitionEntry,
 ) error {
 	paths := make([]string, 0, len(transitions))
@@ -159,6 +182,19 @@ func validateClaudeFWHThirdPartyStrictTransitionEntries(
 			strings.TrimSpace(transition.Reason) == "" {
 			return errors.New("Claude FW-H 第三方 strict transition 条目不完整")
 		}
+		paths = append(paths, transition.Path)
+	}
+	if !slices.IsSorted(paths) || len(paths) != len(slices.Compact(paths)) {
+		return errors.New("Claude FW-H 第三方 strict transition 路径未排序或重复")
+	}
+	return nil
+}
+
+// validateClaudeFWHThirdPartyStrictTransitionEntriesCurrentDigests 校验工作树内全部登记文件的当前摘要。
+func validateClaudeFWHThirdPartyStrictTransitionEntriesCurrentDigests(
+	transitions []changeset4SourceTransitionEntry,
+) error {
+	for _, transition := range transitions {
 		source, err := os.ReadFile(filepath.Join("../../..", filepath.FromSlash(transition.Path)))
 		currentDigest := claudeFWHSourceDigest(source)
 		if err != nil || currentDigest != transition.ToSHA256 &&
@@ -173,14 +209,19 @@ func validateClaudeFWHThirdPartyStrictTransitionEntries(
 			) && !upstreamMergeFrameworkTransitionSupersedes(
 			transition.Path, transition.ToSHA256, currentDigest,
 		) {
-			return errors.New("Claude FW-H 第三方 strict transition 当前摘要不一致")
+			return errors.New("Claude FW-H 第三方 strict transition 当前摘要不一致：" + transition.Path)
 		}
-		paths = append(paths, transition.Path)
-	}
-	if !slices.IsSorted(paths) || len(paths) != len(slices.Compact(paths)) {
-		return errors.New("Claude FW-H 第三方 strict transition 路径未排序或重复")
 	}
 	return nil
+}
+
+func validateClaudeFWHThirdPartyStrictTransitionEntries(
+	transitions []changeset4SourceTransitionEntry,
+) error {
+	if err := validateClaudeFWHThirdPartyStrictTransitionEntriesStructure(transitions); err != nil {
+		return err
+	}
+	return validateClaudeFWHThirdPartyStrictTransitionEntriesCurrentDigests(transitions)
 }
 
 func validateClaudeFWHThirdPartyStrictSafety(
@@ -258,25 +299,38 @@ func TestClaudeFWHThirdPartyStrictTransitionsAreFrozen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := validateClaudeFWHThirdPartyStrictSource(source, sourceRaw); err != nil {
-		t.Fatal(err)
-	}
-	if err := validateClaudeFWHThirdPartyStrictSafety(source); err != nil {
-		t.Fatal(err)
-	}
 	testReceipt, testRaw, err := readClaudeFWHThirdPartyStrictTransition(
 		"docs/egress/maintenance/claude-fw-h-third-party-strict-test-transition.json",
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := validateClaudeFWHThirdPartyStrictTest(testReceipt, testRaw); err != nil {
-		t.Fatal(err)
-	}
-	if err := validateClaudeFWHThirdPartyStrictSafety(testReceipt); err != nil {
-		t.Fatal(err)
-	}
-	validateClaudeFWHThirdPartyStrictCandidateApproval(t)
+	// 拆分结构／安全边界／候选批准校验与工作树源码摘要校验，避免普通文件漂移遮蔽非摘要行为断言。
+	t.Run("StructureAndSafety", func(t *testing.T) {
+		if err := validateClaudeFWHThirdPartyStrictSourceStructure(source, sourceRaw); err != nil {
+			t.Fatal(err)
+		}
+		if err := validateClaudeFWHThirdPartyStrictSafety(source); err != nil {
+			t.Fatal(err)
+		}
+		if err := validateClaudeFWHThirdPartyStrictTestStructure(testReceipt, testRaw); err != nil {
+			t.Fatal(err)
+		}
+		if err := validateClaudeFWHThirdPartyStrictSafety(testReceipt); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("CandidateApproval", func(t *testing.T) {
+		validateClaudeFWHThirdPartyStrictCandidateApproval(t)
+	})
+	t.Run("CurrentDigests", func(t *testing.T) {
+		if err := validateClaudeFWHThirdPartyStrictTransitionEntriesCurrentDigests(source.Transitions); err != nil {
+			t.Fatal(err)
+		}
+		if err := validateClaudeFWHThirdPartyStrictTransitionEntriesCurrentDigests(testReceipt.Transitions); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func validateClaudeFWHThirdPartyStrictCandidateApproval(t *testing.T) {

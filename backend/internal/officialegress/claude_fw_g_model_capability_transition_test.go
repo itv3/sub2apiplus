@@ -83,7 +83,8 @@ type claudeFWGModelCapabilityTransitionReceipt struct {
 	Result string `json:"result"`
 }
 
-func loadClaudeFWGModelCapabilityTransition() (
+// parseClaudeFWGModelCapabilityTransition 读取并校验收据顶层事实、身份、证据与条目静态结构，不校验当前工作树源码摘要。
+func parseClaudeFWGModelCapabilityTransition() (
 	claudeFWGModelCapabilityTransitionReceipt,
 	error,
 ) {
@@ -111,7 +112,21 @@ func loadClaudeFWGModelCapabilityTransition() (
 	if err := validateClaudeFWGModelCapabilityEvidence(receipt); err != nil {
 		return receipt, err
 	}
-	if err := validateClaudeFWGModelCapabilityTransitions(receipt.Transitions); err != nil {
+	if err := validateClaudeFWGModelCapabilityTransitionsStructure(receipt.Transitions); err != nil {
+		return receipt, err
+	}
+	return receipt, nil
+}
+
+func loadClaudeFWGModelCapabilityTransition() (
+	claudeFWGModelCapabilityTransitionReceipt,
+	error,
+) {
+	receipt, err := parseClaudeFWGModelCapabilityTransition()
+	if err != nil {
+		return receipt, err
+	}
+	if err := validateClaudeFWGModelCapabilityTransitionsCurrentDigests(receipt.Transitions); err != nil {
 		return receipt, err
 	}
 	return receipt, nil
@@ -268,7 +283,8 @@ func validateClaudeFWGModelCapabilityEvidence(
 	return nil
 }
 
-func validateClaudeFWGModelCapabilityTransitions(
+// validateClaudeFWGModelCapabilityTransitionsStructure 校验 transition 条目静态事实与集合闭合，不读取工作树源码文件。
+func validateClaudeFWGModelCapabilityTransitionsStructure(
 	transitions []changeset4SourceTransitionEntry,
 ) error {
 	wantBefore := map[string]string{
@@ -296,6 +312,21 @@ func validateClaudeFWGModelCapabilityTransitions(
 			strings.TrimSpace(transition.Reason) == "" {
 			return errors.New("Claude 模型能力源码 transition 条目非法")
 		}
+		paths = append(paths, transition.Path)
+		delete(wantBefore, transition.Path)
+	}
+	if len(wantBefore) != 0 || !slices.IsSorted(paths) ||
+		len(paths) != len(slices.Compact(paths)) {
+		return errors.New("Claude 模型能力源码 transition 集合不闭合")
+	}
+	return nil
+}
+
+// validateClaudeFWGModelCapabilityTransitionsCurrentDigests 校验工作树内全部登记源码的当前摘要。
+func validateClaudeFWGModelCapabilityTransitionsCurrentDigests(
+	transitions []changeset4SourceTransitionEntry,
+) error {
+	for _, transition := range transitions {
 		raw, err := os.ReadFile(
 			filepath.Join("../../..", filepath.FromSlash(transition.Path)),
 		)
@@ -315,16 +346,19 @@ func validateClaudeFWGModelCapabilityTransitions(
 		) && !upstreamMergeFrameworkTransitionSupersedes(
 			transition.Path, transition.ToSHA256, currentDigest,
 		) {
-			return errors.New("Claude 模型能力源码 transition 当前摘要不一致")
+			return errors.New("Claude 模型能力源码 transition 当前摘要不一致：" + transition.Path)
 		}
-		paths = append(paths, transition.Path)
-		delete(wantBefore, transition.Path)
-	}
-	if len(wantBefore) != 0 || !slices.IsSorted(paths) ||
-		len(paths) != len(slices.Compact(paths)) {
-		return errors.New("Claude 模型能力源码 transition 集合不闭合")
 	}
 	return nil
+}
+
+func validateClaudeFWGModelCapabilityTransitions(
+	transitions []changeset4SourceTransitionEntry,
+) error {
+	if err := validateClaudeFWGModelCapabilityTransitionsStructure(transitions); err != nil {
+		return err
+	}
+	return validateClaudeFWGModelCapabilityTransitionsCurrentDigests(transitions)
 }
 
 const EMPTYFileSHA256ForTest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -397,22 +431,31 @@ func claudeFWGModelCapabilityTransitionSupersedes(
 }
 
 func TestClaudeFWGModelCapabilityTransitionIsFrozen(t *testing.T) {
-	if _, err := loadClaudeFWGModelCapabilityTransition(); err != nil {
-		t.Fatal(err)
-	}
-	profile, err := loadClaudeFWGProfile()
+	receipt, err := parseClaudeFWGModelCapabilityTransition()
 	if err != nil {
 		t.Fatal(err)
 	}
-	wire, err := loadClaudeFWGWire()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(profile.document.Rules) != 40 ||
-		profile.document.Identity.ModelCapabilityCatalogSHA256 !=
-			wire.Identity.ModelCapabilityCatalogDigest ||
-		wire.Identity.ModelCapabilityCatalogDigest !=
-			claudeFWGModelCapabilityCatalogSHA256 {
-		t.Fatal("Claude 公共规则与模型能力目录未形成独立内容寻址绑定")
-	}
+	// 拆分内容寻址制品绑定断言与工作树源码摘要校验，避免普通文件漂移遮蔽制品绑定行为检查。
+	t.Run("ArtifactBinding", func(t *testing.T) {
+		profile, err := loadClaudeFWGProfile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		wire, err := loadClaudeFWGWire()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(profile.document.Rules) != 40 ||
+			profile.document.Identity.ModelCapabilityCatalogSHA256 !=
+				wire.Identity.ModelCapabilityCatalogDigest ||
+			wire.Identity.ModelCapabilityCatalogDigest !=
+				claudeFWGModelCapabilityCatalogSHA256 {
+			t.Fatal("Claude 公共规则与模型能力目录未形成独立内容寻址绑定")
+		}
+	})
+	t.Run("CurrentDigests", func(t *testing.T) {
+		if err := validateClaudeFWGModelCapabilityTransitionsCurrentDigests(receipt.Transitions); err != nil {
+			t.Fatal(err)
+		}
+	})
 }

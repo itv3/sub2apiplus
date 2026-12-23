@@ -283,11 +283,103 @@ class CiEvidenceTest(unittest.TestCase):
         pushed = push_candidate_for_ci(plan)
         branch = f"upstream-merge/{plan.plan_id}"
         self.assertEqual((pushed["branch"], pushed["commit"]), (branch, self.fixture.fork))
+        self.assertTrue(Path(pushed["record"]).is_file())
         listed = run(self.fixture.root, "git", "ls-remote", "origin", f"refs/heads/{branch}")
         self.assertTrue(listed.startswith(self.fixture.fork))
-        self.assertEqual(delete_ci_branch(plan)["result"], "deleted")
-        self.assertEqual(delete_ci_branch(plan)["result"], "absent")
+        # 缺少 finalize 收据与 replay 证据时拒绝删除。
+        with self.assertRaisesRegex(UpstreamMergeError, "finalize"):
+            delete_ci_branch(plan)
+        # 写入合规的 finalize 正式收据与通过的 replay 证据。
+        final_tree = run(self.fixture.root, "git", "rev-parse", f"{self.fixture.fork}^{{tree}}")
+        receipt_path = plan.output_path("upstream_merge_receipt")
+        receipt_doc = {
+            "schema_version": "official-egress-upstream-merge-receipt/v1",
+            "plan_id": plan.plan_id,
+            "plan_identity_sha256": plan.identity,
+            "repository": {"final_commit": self.fixture.fork, "final_tree": final_tree},
+            "result": "upstream_source_baseline_updated",
+        }
+        write_json_once(receipt_path, receipt_doc)
+        with self.assertRaisesRegex(UpstreamMergeError, "replay"):
+            delete_ci_branch(plan)
+        replay_path = self.temp_root / "replay-result.json"
+        from tools.upstream_merge.canonical import sha256_file
+        write_json_once(
+            replay_path,
+            {
+                "schema_version": "official-egress-upstream-merge-replay-result/v1",
+                "plan_id": plan.plan_id,
+                "receipt_sha256": sha256_file(receipt_path),
+                "final_commit": self.fixture.fork,
+                "final_tree": final_tree,
+                "result": "passed",
+            },
+        )
+        self.assertEqual(delete_ci_branch(plan, replay_report=replay_path)["result"], "deleted")
+        self.assertEqual(delete_ci_branch(plan, replay_report=replay_path)["result"], "absent")
         self.assertEqual(run(self.fixture.root, "git", "ls-remote", "origin", "refs/heads/main"), "")
+
+    def test_ci_integration_cached_ok_line_is_rejected(self) -> None:
+        # U-4：repository 包出现 (cached) 不算真实执行，必须拒绝导入。
+        plan = self.plan("awaiting")
+        run_verification_gates(plan, "attempt-001")
+        cached_log = INTEGRATION_LOG.replace("25.361s", "(cached)")
+        with self.assertRaisesRegex(UpstreamMergeError, "integration 真实执行"):
+            import_ci_evidence(
+                plan,
+                "attempt-002",
+                "attempt-001",
+                repository_slug="itv3/sub2apiplus",
+                api=self.api(log=cached_log),
+            )
+        self.assertFalse(self.receipt_path("attempt-002").parent.exists())
+
+    def test_ci_cleanup_refuses_on_missing_record_or_remote_sha_drift(self) -> None:
+        # U-6：无创建记录、或远端分支 SHA 与最后一次 ci-push 发生漂移时必须拒绝删除并保留远端分支。
+        remote = self.temp_root / "origin-drift.git"
+        run(self.temp_root, "git", "init", "-q", "--bare", str(remote))
+        run(self.fixture.root, "git", "remote", "add", "origin", str(remote))
+        plan = self.plan("passed")
+        branch = f"upstream-merge/{plan.plan_id}"
+        # 1. 未经 ci-push 创建记录直接调 ci-cleanup -> 拒绝
+        with self.assertRaisesRegex(UpstreamMergeError, "ci-push 持久化创建记录"):
+            delete_ci_branch(plan)
+
+        # 2. 走 ci-push 并准备好合规 finalize + replay，再故意把远端分支推到另一个 commit（模拟漂移）
+        push_candidate_for_ci(plan)
+        final_tree = run(self.fixture.root, "git", "rev-parse", f"{self.fixture.fork}^{{tree}}")
+        receipt_path = plan.output_path("upstream_merge_receipt")
+        write_json_once(
+            receipt_path,
+            {
+                "schema_version": "official-egress-upstream-merge-receipt/v1",
+                "plan_id": plan.plan_id,
+                "plan_identity_sha256": plan.identity,
+                "repository": {"final_commit": self.fixture.fork, "final_tree": final_tree},
+                "result": "upstream_source_baseline_updated",
+            },
+        )
+        from tools.upstream_merge.canonical import sha256_file
+
+        replay_path = self.temp_root / "replay-drift.json"
+        write_json_once(
+            replay_path,
+            {
+                "schema_version": "official-egress-upstream-merge-replay-result/v1",
+                "plan_id": plan.plan_id,
+                "receipt_sha256": sha256_file(receipt_path),
+                "final_commit": self.fixture.fork,
+                "final_tree": final_tree,
+                "result": "passed",
+            },
+        )
+        # 用上游提交强推覆盖远端临时分支制造 SHA 漂移
+        run(self.fixture.root, "git", "push", "--force", "origin", f"{self.fixture.upstream}:refs/heads/{branch}")
+        with self.assertRaisesRegex(UpstreamMergeError, "SHA 发生漂移"):
+            delete_ci_branch(plan, replay_report=replay_path)
+        # 确认远端分支仍保留未被删除
+        listed = run(self.fixture.root, "git", "ls-remote", "origin", f"refs/heads/{branch}")
+        self.assertTrue(listed.startswith(self.fixture.upstream))
 
 
 if __name__ == "__main__":

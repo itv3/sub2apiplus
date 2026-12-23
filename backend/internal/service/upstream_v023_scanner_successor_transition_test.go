@@ -71,7 +71,8 @@ func loadUpstreamV023ScannerSuccessorTransitionService() (upstreamV023ScannerSuc
 	return upstreamV023ScannerSuccessorServiceCached, upstreamV023ScannerSuccessorServiceLoadErr
 }
 
-func readUpstreamV023ScannerSuccessorTransitionService() (upstreamV023ScannerSuccessorReceiptService, error) {
+// parseUpstreamV023ScannerSuccessorTransitionService 仅读取并校验收据 JSON 语法与自摘要，不校验当前工作树源码摘要。
+func parseUpstreamV023ScannerSuccessorTransitionService() (upstreamV023ScannerSuccessorReceiptService, error) {
 	var receipt upstreamV023ScannerSuccessorReceiptService
 	raw, err := os.ReadFile(filepath.Join("../../..", filepath.FromSlash(upstreamV023ScannerSuccessorTransitionServicePath)))
 	if err != nil {
@@ -98,13 +99,23 @@ func readUpstreamV023ScannerSuccessorTransitionService() (upstreamV023ScannerSuc
 	if upstreamMergeFrameworkServiceDigest(canonical) != receipt.IdentitySHA256 {
 		return receipt, errors.New("上游 v0.2.3 scanner successor transition 自摘要不一致")
 	}
+	return receipt, nil
+}
+
+func readUpstreamV023ScannerSuccessorTransitionService() (upstreamV023ScannerSuccessorReceiptService, error) {
+	receipt, err := parseUpstreamV023ScannerSuccessorTransitionService()
+	if err != nil {
+		return receipt, err
+	}
 	if err := validateUpstreamV023ScannerSuccessorTransitionService(receipt); err != nil {
 		return receipt, err
 	}
 	return receipt, nil
 }
 
-func validateUpstreamV023ScannerSuccessorTransitionService(receipt upstreamV023ScannerSuccessorReceiptService) error {
+// validateUpstreamV023ScannerSuccessorTransitionServiceStructure 校验顶层事实、前序收据摘要、验证集、安全边界与条目静态闭集，
+// 不核对工作树中 transitions／additions 指向文件的当前摘要。
+func validateUpstreamV023ScannerSuccessorTransitionServiceStructure(receipt upstreamV023ScannerSuccessorReceiptService) error {
 	if receipt.SchemaVersion != "official-egress-upstream-v0.2.3-scanner-successor-source-transition/v1" ||
 		receipt.IssuedAtUTC != "2026-09-09T00:00:00Z" ||
 		receipt.BaseCommit != "5dc9788bddef63cb9ef40dba67d8b0888d4d0f251" ||
@@ -152,15 +163,6 @@ func validateUpstreamV023ScannerSuccessorTransitionService(receipt upstreamV023S
 			strings.TrimSpace(transition.Reason) == "" {
 			return errors.New("上游 v0.2.3 scanner successor transition 条目非法")
 		}
-		current, readErr := os.ReadFile(filepath.Join("../../..", filepath.FromSlash(transition.Path)))
-		if readErr != nil || (upstreamMergeFrameworkServiceDigest(current) != transition.ToSHA256 &&
-			!upstreamMergeFrameworkV3SuccessorSupersedesService(
-				transition.Path, transition.ToSHA256, upstreamMergeFrameworkServiceDigest(current),
-			) && !auditedSourceSuccessorReachesService(
-			transition.Path, transition.ToSHA256, upstreamMergeFrameworkServiceDigest(current),
-		)) {
-			return errors.New("上游 v0.2.3 scanner successor transition 当前摘要不一致：" + transition.Path)
-		}
 		paths = append(paths, transition.Path)
 	}
 	expectedAdditions := map[string]struct{}{
@@ -174,13 +176,6 @@ func validateUpstreamV023ScannerSuccessorTransitionService(receipt upstreamV023S
 			strings.TrimSpace(addition.Reason) == "" {
 			return errors.New("上游 v0.2.3 scanner successor addition 条目非法")
 		}
-		current, readErr := os.ReadFile(filepath.Join("../../..", filepath.FromSlash(addition.Path)))
-		if readErr != nil || (upstreamMergeFrameworkServiceDigest(current) != addition.SHA256 &&
-			!upstreamMergeFrameworkV3SuccessorSupersedesService(
-				addition.Path, addition.SHA256, upstreamMergeFrameworkServiceDigest(current),
-			)) {
-			return errors.New("上游 v0.2.3 scanner successor addition 当前摘要不一致：" + addition.Path)
-		}
 		additionPaths = append(additionPaths, addition.Path)
 	}
 	if len(receipt.Transitions) != len(expectedFrom) || len(receipt.Additions) != len(expectedAdditions) ||
@@ -189,6 +184,45 @@ func validateUpstreamV023ScannerSuccessorTransitionService(receipt upstreamV023S
 		return errors.New("上游 v0.2.3 scanner successor 路径闭集非法")
 	}
 	return nil
+}
+
+// validateUpstreamV023ScannerSuccessorTransitionServiceCurrentDigests 校验工作树内所有登记 transitions／additions 的当前摘要。
+func validateUpstreamV023ScannerSuccessorTransitionServiceCurrentDigests(receipt upstreamV023ScannerSuccessorReceiptService) error {
+	return validateUpstreamV023ScannerSuccessorTransitionServiceCurrentDigestsFromRoot("../../..", receipt)
+}
+
+func validateUpstreamV023ScannerSuccessorTransitionServiceCurrentDigestsFromRoot(
+	repoRoot string,
+	receipt upstreamV023ScannerSuccessorReceiptService,
+) error {
+	for _, transition := range receipt.Transitions {
+		current, readErr := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(transition.Path)))
+		if readErr != nil || (upstreamMergeFrameworkServiceDigest(current) != transition.ToSHA256 &&
+			!upstreamMergeFrameworkV3SuccessorSupersedesService(
+				transition.Path, transition.ToSHA256, upstreamMergeFrameworkServiceDigest(current),
+			) && !auditedSourceSuccessorReachesService(
+			transition.Path, transition.ToSHA256, upstreamMergeFrameworkServiceDigest(current),
+		)) {
+			return errors.New("上游 v0.2.3 scanner successor transition 当前摘要不一致：" + transition.Path)
+		}
+	}
+	for _, addition := range receipt.Additions {
+		current, readErr := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(addition.Path)))
+		if readErr != nil || (upstreamMergeFrameworkServiceDigest(current) != addition.SHA256 &&
+			!upstreamMergeFrameworkV3SuccessorSupersedesService(
+				addition.Path, addition.SHA256, upstreamMergeFrameworkServiceDigest(current),
+			)) {
+			return errors.New("上游 v0.2.3 scanner successor addition 当前摘要不一致：" + addition.Path)
+		}
+	}
+	return nil
+}
+
+func validateUpstreamV023ScannerSuccessorTransitionService(receipt upstreamV023ScannerSuccessorReceiptService) error {
+	if err := validateUpstreamV023ScannerSuccessorTransitionServiceStructure(receipt); err != nil {
+		return err
+	}
+	return validateUpstreamV023ScannerSuccessorTransitionServiceCurrentDigests(receipt)
 }
 
 func upstreamV023ScannerSuccessorTransitionSupersedesService(path, priorDigest, currentDigest string) bool {
@@ -210,20 +244,101 @@ func upstreamV023ScannerSuccessorTransitionSupersedesService(path, priorDigest, 
 }
 
 func TestUpstreamV023ScannerSuccessorTransitionServiceIsFrozen(t *testing.T) {
-	if _, err := loadUpstreamV023ScannerSuccessorTransitionService(); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestUpstreamV023ScannerSuccessorTransitionServiceRejectsMutation(t *testing.T) {
-	receipt, err := loadUpstreamV023ScannerSuccessorTransitionService()
+	receipt, err := parseUpstreamV023ScannerSuccessorTransitionService()
 	if err != nil {
 		t.Fatal(err)
 	}
-	mutated := receipt
-	mutated.Transitions = append([]upstreamV023ScannerSuccessorTransitionService(nil), receipt.Transitions...)
-	mutated.Transitions[0].ToSHA256 = strings.Repeat("0", 64)
-	if err := validateUpstreamV023ScannerSuccessorTransitionService(mutated); err == nil {
-		t.Fatal("变异后的上游 v0.2.3 scanner successor transition 被错误接受")
+	// 拆分结构校验与工作树当前摘要校验，避免普通文件漂移遮蔽结构或安全边界错误。
+	t.Run("Structure", func(t *testing.T) {
+		if err := validateUpstreamV023ScannerSuccessorTransitionServiceStructure(receipt); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("CurrentDigests", func(t *testing.T) {
+		if err := validateUpstreamV023ScannerSuccessorTransitionServiceCurrentDigests(receipt); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestUpstreamV023ScannerSuccessorTransitionServiceRejectsMutation(t *testing.T) {
+	// 从纯解析基线出发，不依赖工作树当前源码摘要，确保普通摘要漂移时变异测试独立实跑并命中精确拒绝原因。
+	receipt, err := parseUpstreamV023ScannerSuccessorTransitionService()
+	if err != nil {
+		t.Fatal(err)
 	}
+	if err := validateUpstreamV023ScannerSuccessorTransitionServiceStructure(receipt); err != nil {
+		t.Fatalf("未变异的 scanner successor 收据结构校验意外失败（errNil=%v）", err == nil)
+	}
+
+	t.Run("SafetyRelaxed", func(t *testing.T) {
+		mutated := receipt
+		mutated.Safety.LiveAccountUsed = true
+		err := validateUpstreamV023ScannerSuccessorTransitionServiceStructure(mutated)
+		if err == nil || err.Error() != "上游 v0.2.3 scanner successor transition 安全边界非法" {
+			t.Fatalf("期望精确命中安全边界非法拒绝原因（errNil=%v）", err == nil)
+		}
+	})
+
+	t.Run("TransitionToEqualsFrom", func(t *testing.T) {
+		mutated := receipt
+		mutated.Transitions = append([]upstreamV023ScannerSuccessorTransitionService(nil), receipt.Transitions...)
+		mutated.Transitions[0].ToSHA256 = mutated.Transitions[0].FromSHA256
+		err := validateUpstreamV023ScannerSuccessorTransitionServiceStructure(mutated)
+		if err == nil || err.Error() != "上游 v0.2.3 scanner successor transition 条目非法" {
+			t.Fatalf("期望精确命中条目非法拒绝原因（errNil=%v）", err == nil)
+		}
+	})
+
+	t.Run("TamperedToSHA256", func(t *testing.T) {
+		fakeRoot := t.TempDir()
+		mutated := receipt
+		mutated.Transitions = append([]upstreamV023ScannerSuccessorTransitionService(nil), receipt.Transitions...)
+		mutated.Additions = append([]upstreamV023ScannerSuccessorAdditionService(nil), receipt.Additions...)
+		for idx, tr := range mutated.Transitions {
+			target := filepath.Join(fakeRoot, filepath.FromSlash(tr.Path))
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			content := []byte("synthetic-scanner-service-transition-" + tr.Path)
+			if err := os.WriteFile(target, content, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			mutated.Transitions[idx].ToSHA256 = upstreamMergeFrameworkServiceDigest(content)
+		}
+		for idx, ad := range mutated.Additions {
+			target := filepath.Join(fakeRoot, filepath.FromSlash(ad.Path))
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			content := []byte("synthetic-scanner-service-addition-" + ad.Path)
+			if err := os.WriteFile(target, content, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			mutated.Additions[idx].SHA256 = upstreamMergeFrameworkServiceDigest(content)
+		}
+		targetPath := mutated.Transitions[0].Path
+		mutated.Transitions[0].ToSHA256 = strings.Repeat("0", 64)
+		err := validateUpstreamV023ScannerSuccessorTransitionServiceCurrentDigestsFromRoot(fakeRoot, mutated)
+		wantErr := "上游 v0.2.3 scanner successor transition 当前摘要不一致" + "：" + targetPath
+		if err == nil || err.Error() != wantErr {
+			t.Fatalf("期望精确命中被篡改 transition 的摘要校验失败（target=%q errNil=%v）", targetPath, err == nil)
+		}
+	})
+
+	t.Run("DriftDoesNotMaskStructureMutation", func(t *testing.T) {
+		fakeRoot := t.TempDir()
+		targetPath := receipt.Transitions[0].Path
+		wantDriftErr := "上游 v0.2.3 scanner successor transition 当前摘要不一致" + "：" + targetPath
+		driftErr := validateUpstreamV023ScannerSuccessorTransitionServiceCurrentDigestsFromRoot(fakeRoot, receipt)
+		if driftErr == nil || driftErr.Error() != wantDriftErr {
+			t.Fatalf("期望临时目录独立命中目标条目的摘要校验失败（target=%q errNil=%v）", targetPath, driftErr == nil)
+		}
+		mutated := receipt
+		mutated.Additions = mutated.Additions[1:]
+		structErr := validateUpstreamV023ScannerSuccessorTransitionServiceStructure(mutated)
+		if structErr == nil || structErr.Error() != "上游 v0.2.3 scanner successor 路径闭集非法" {
+			t.Fatalf("期望在摘要漂移同时独立命中路径闭集非法拒绝原因（errNil=%v）", structErr == nil)
+		}
+	})
 }

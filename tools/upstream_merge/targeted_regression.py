@@ -644,15 +644,21 @@ def egress_spec_go_test_patterns(makefile_text: str) -> list[str]:
     """Makefile 里 ``egress-spec-go-test`` 目标列出的包模式（相对 backend，形如 ``internal/officialegress/...``）。"""
 
     patterns: list[str] = []
+    seen: set[str] = set()
     lines = makefile_text.splitlines()
     for index, line in enumerate(lines):
         if line.startswith("egress-spec-go-test:"):
             for body in lines[index + 1 :]:
                 if body and not body.startswith(("\t", " ")):
                     break
-                for token in body.replace("\\", " ").split():
+                # 兼容纯 shell 换行写法与内联 Python 列表写法里的包路径 token（去引号、逗号与方括号）。
+                for raw_token in body.replace("\\", " ").split():
+                    token = raw_token.strip("[]\"',;")
                     if _MAKE_PACKAGE_RE.match(token):
-                        patterns.append(token[2:].rstrip("/"))
+                        normalized = token[2:].rstrip("/")
+                        if normalized not in seen:
+                            seen.add(normalized)
+                            patterns.append(normalized)
             break
     return patterns
 

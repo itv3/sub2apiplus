@@ -57,9 +57,14 @@ func loadUpstreamV023SourceTransition() (upstreamV023SourceTransitionReceipt, er
 	return upstreamV023SourceTransitionCached, upstreamV023SourceTransitionLoadErr
 }
 
-func readUpstreamV023SourceTransition() (upstreamV023SourceTransitionReceipt, error) {
+// parseUpstreamV023SourceTransition 仅读取并校验收据文件 JSON 语法与自摘要，不校验当前工作树源码摘要。
+func parseUpstreamV023SourceTransition() (upstreamV023SourceTransitionReceipt, error) {
+	return parseUpstreamV023SourceTransitionFromRoot("../../..")
+}
+
+func parseUpstreamV023SourceTransitionFromRoot(repoRoot string) (upstreamV023SourceTransitionReceipt, error) {
 	var receipt upstreamV023SourceTransitionReceipt
-	raw, err := os.ReadFile(filepath.Join("../../..", filepath.FromSlash(upstreamV023SourceTransitionPath)))
+	raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(upstreamV023SourceTransitionPath)))
 	if err != nil {
 		return receipt, err
 	}
@@ -80,13 +85,23 @@ func readUpstreamV023SourceTransition() (upstreamV023SourceTransitionReceipt, er
 	if err != nil || upstreamMergeFrameworkDigest(append(canonical, '\n')) != receipt.IdentitySHA256 {
 		return receipt, errors.New("上游 v0.2.3 源码 transition 自摘要不一致")
 	}
+	return receipt, nil
+}
+
+func readUpstreamV023SourceTransition() (upstreamV023SourceTransitionReceipt, error) {
+	receipt, err := parseUpstreamV023SourceTransition()
+	if err != nil {
+		return receipt, err
+	}
 	if err := validateUpstreamV023SourceTransition(receipt); err != nil {
 		return receipt, err
 	}
 	return receipt, nil
 }
 
-func validateUpstreamV023SourceTransition(receipt upstreamV023SourceTransitionReceipt) error {
+// validateUpstreamV023SourceTransitionStructure 校验顶层事实、Git 祖先与 tree 绑定、条目静态约束与路径排序，
+// 不读取工作树内的源码文件内容。
+func validateUpstreamV023SourceTransitionStructure(receipt upstreamV023SourceTransitionReceipt) error {
 	if receipt.SchemaVersion != "official-egress-upstream-source-transition/v2" ||
 		receipt.BaseCommit != upstreamV023SourceBaseCommit ||
 		!upstreamV023GitObject(receipt.CurrentCommit) ||
@@ -113,7 +128,7 @@ func validateUpstreamV023SourceTransition(receipt upstreamV023SourceTransitionRe
 	}
 	paths := make([]string, 0, len(receipt.Entries))
 	for _, entry := range receipt.Entries {
-		if err := validateUpstreamV023SourceTransitionEntry(entry); err != nil {
+		if err := validateUpstreamV023SourceTransitionEntryStructure(entry); err != nil {
 			return err
 		}
 		paths = append(paths, entry.Path)
@@ -124,7 +139,28 @@ func validateUpstreamV023SourceTransition(receipt upstreamV023SourceTransitionRe
 	return nil
 }
 
-func validateUpstreamV023SourceTransitionEntry(entry upstreamV023SourceTransitionEntry) error {
+// validateUpstreamV023SourceTransitionCurrentDigests 校验工作树内所有登记条目的存在性与当前摘要。
+func validateUpstreamV023SourceTransitionCurrentDigests(receipt upstreamV023SourceTransitionReceipt) error {
+	return validateUpstreamV023SourceTransitionCurrentDigestsFromRoot("../../..", receipt)
+}
+
+func validateUpstreamV023SourceTransitionCurrentDigestsFromRoot(repoRoot string, receipt upstreamV023SourceTransitionReceipt) error {
+	for _, entry := range receipt.Entries {
+		if err := validateUpstreamV023SourceTransitionEntryDigest(repoRoot, entry); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateUpstreamV023SourceTransition(receipt upstreamV023SourceTransitionReceipt) error {
+	if err := validateUpstreamV023SourceTransitionStructure(receipt); err != nil {
+		return err
+	}
+	return validateUpstreamV023SourceTransitionCurrentDigests(receipt)
+}
+
+func validateUpstreamV023SourceTransitionEntryStructure(entry upstreamV023SourceTransitionEntry) error {
 	if strings.TrimSpace(entry.Path) == "" || filepath.IsAbs(filepath.FromSlash(entry.Path)) ||
 		strings.HasPrefix(filepath.ToSlash(entry.Path), "../") || strings.TrimSpace(entry.Reason) == "" {
 		return errors.New("上游 v0.2.3 源码 transition 条目非法")
@@ -148,7 +184,11 @@ func validateUpstreamV023SourceTransitionEntry(entry upstreamV023SourceTransitio
 	default:
 		return errors.New("上游 v0.2.3 源码 transition 状态非法")
 	}
-	currentPath := filepath.Join("../../..", filepath.FromSlash(entry.Path))
+	return nil
+}
+
+func validateUpstreamV023SourceTransitionEntryDigest(repoRoot string, entry upstreamV023SourceTransitionEntry) error {
+	currentPath := filepath.Join(repoRoot, filepath.FromSlash(entry.Path))
 	if entry.CurrentSHA256 == nil {
 		if _, err := os.Stat(currentPath); !errors.Is(err, os.ErrNotExist) {
 			return errors.New("上游 v0.2.3 源码 transition 删除路径仍存在：" + entry.Path)
@@ -160,6 +200,13 @@ func validateUpstreamV023SourceTransitionEntry(entry upstreamV023SourceTransitio
 		return errors.New("上游 v0.2.3 源码 transition 当前摘要不一致：" + entry.Path)
 	}
 	return nil
+}
+
+func validateUpstreamV023SourceTransitionEntry(entry upstreamV023SourceTransitionEntry) error {
+	if err := validateUpstreamV023SourceTransitionEntryStructure(entry); err != nil {
+		return err
+	}
+	return validateUpstreamV023SourceTransitionEntryDigest("../../..", entry)
 }
 
 func upstreamV023DigestPointer(value *string) bool {
@@ -258,20 +305,96 @@ func upstreamV023PriorReachesSourceBase(path, priorDigest, baseDigest string) bo
 }
 
 func TestUpstreamV023SourceTransitionIsFrozen(t *testing.T) {
-	if _, err := loadUpstreamV023SourceTransition(); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestUpstreamV023SourceTransitionRejectsMutation(t *testing.T) {
-	receipt, err := loadUpstreamV023SourceTransition()
+	receipt, err := parseUpstreamV023SourceTransition()
 	if err != nil {
 		t.Fatal(err)
 	}
-	mutated := receipt
-	mutated.Entries = append([]upstreamV023SourceTransitionEntry(nil), receipt.Entries...)
-	mutated.Entries[0].Path = "../越界"
-	if err := validateUpstreamV023SourceTransition(mutated); err == nil {
-		t.Fatal("变异后的上游 v0.2.3 源码 transition 被错误接受")
+	// 拆分结构校验与工作树当前摘要校验，避免普通文件漂移遮蔽结构或提交关系错误。
+	t.Run("Structure", func(t *testing.T) {
+		if err := validateUpstreamV023SourceTransitionStructure(receipt); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("CurrentDigests", func(t *testing.T) {
+		if err := validateUpstreamV023SourceTransitionCurrentDigests(receipt); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestUpstreamV023SourceTransitionRejectsMutation(t *testing.T) {
+	// 从纯解析基线出发，不依赖工作树当前源码摘要，确保普通摘要漂移时变异测试独立实跑并命中精确拒绝原因。
+	receipt, err := parseUpstreamV023SourceTransition()
+	if err != nil {
+		t.Fatal(err)
 	}
+	if err := validateUpstreamV023SourceTransitionStructure(receipt); err != nil {
+		t.Fatalf("未变异的上游 v0.2.3 源码 transition 结构校验意外失败（errNil=%v）", err == nil)
+	}
+
+	t.Run("PathTraversal", func(t *testing.T) {
+		mutated := receipt
+		mutated.Entries = append([]upstreamV023SourceTransitionEntry(nil), receipt.Entries...)
+		mutated.Entries[0].Path = "../越界"
+		err := validateUpstreamV023SourceTransitionStructure(mutated)
+		if err == nil || err.Error() != "上游 v0.2.3 源码 transition 条目非法" {
+			t.Fatalf("期望精确命中条目非法拒绝原因（errNil=%v）", err == nil)
+		}
+	})
+
+	t.Run("EntryCountMismatch", func(t *testing.T) {
+		mutated := receipt
+		mutated.EntryCount++
+		err := validateUpstreamV023SourceTransitionStructure(mutated)
+		if err == nil || err.Error() != "上游 v0.2.3 源码 transition 顶层事实非法" {
+			t.Fatalf("期望精确命中顶层事实非法拒绝原因（errNil=%v）", err == nil)
+		}
+	})
+
+	t.Run("TamperedCurrentDigest", func(t *testing.T) {
+		// 使用隔离的临时仓库根目录，只构造第一条带 CurrentSHA256 的条目并注入全零摘要篡改。
+		var targetEntry upstreamV023SourceTransitionEntry
+		found := false
+		for _, entry := range receipt.Entries {
+			if entry.CurrentSHA256 != nil {
+				targetEntry = entry
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatal("收据缺少带 CurrentSHA256 的条目")
+		}
+		fakeRoot := t.TempDir()
+		targetFile := filepath.Join(fakeRoot, filepath.FromSlash(targetEntry.Path))
+		if err := os.MkdirAll(filepath.Dir(targetFile), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(targetFile, []byte("synthetic-v023-source"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		tampered := strings.Repeat("0", 64)
+		targetEntry.CurrentSHA256 = &tampered
+		err := validateUpstreamV023SourceTransitionEntryDigest(fakeRoot, targetEntry)
+		wantErr := "上游 v0.2.3 源码 transition 当前摘要不一致" + "：" + targetEntry.Path
+		if err == nil || err.Error() != wantErr {
+			t.Fatalf("期望精确命中被篡改条目的摘要校验失败（target=%q errNil=%v）", targetEntry.Path, err == nil)
+		}
+	})
+
+	t.Run("DriftDoesNotMaskStructureMutation", func(t *testing.T) {
+		fakeRoot := t.TempDir()
+		driftErr := validateUpstreamV023SourceTransitionCurrentDigestsFromRoot(fakeRoot, receipt)
+		if driftErr == nil || !strings.Contains(driftErr.Error(), "上游 v0.2.3 源码 transition 当前摘要不一致") ||
+			strings.Contains(driftErr.Error(), "状态非法") {
+			t.Fatalf("期望临时目录独立命中摘要校验失败（errNil=%v）", driftErr == nil)
+		}
+		mutated := receipt
+		mutated.Entries = append([]upstreamV023SourceTransitionEntry(nil), receipt.Entries...)
+		mutated.Entries[0].Status = "X"
+		structErr := validateUpstreamV023SourceTransitionStructure(mutated)
+		if structErr == nil || structErr.Error() != "上游 v0.2.3 源码 transition 状态非法" {
+			t.Fatalf("期望在摘要漂移同时独立命中状态非法拒绝原因（errNil=%v）", structErr == nil)
+		}
+	})
 }

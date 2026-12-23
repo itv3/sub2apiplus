@@ -332,11 +332,26 @@ class RunFastTest(FastFixture):
 
     def test_egress_spec_step_is_attributed_through_the_executor_summary(self) -> None:
         # 假的统一调度执行器：把汇总与失败单元日志写到 $UNIT_EXECUTOR_OUT_DIR/check-egress-spec/ 下，与 entry_gates 一致。
+        # 包含全部 8 个额外命令包的独立 ok 行，满足 require_extra_packages_passed=True 强校验。
+        extra_ok = "".join(
+            f"ok  \t{MODULE}/{pkg}\t0.100s\n"
+            for pkg in (
+                "cmd/egressruntimedump",
+                "cmd/egresscatalogstage",
+                "cmd/egressprofiledump",
+                "cmd/egressreleasegraphdump",
+                "cmd/egressbindingdump",
+                "cmd/egressconflictinventory",
+                "cmd/egressseal",
+                "cmd/egressscan",
+            )
+        )
+        full_egress_log = FROZEN_GO_OUTPUT + extra_ok
         code = (
             "import json, os, pathlib, sys\n"
             "base = pathlib.Path(os.environ['UNIT_EXECUTOR_OUT_DIR']) / 'check-egress-spec'\n"
             "base.mkdir(parents=True)\n"
-            f"log = base / 'unit.log'; log.write_text({FROZEN_GO_OUTPUT!r}, encoding='utf-8')\n"
+            f"log = base / 'unit.log'; log.write_text({full_egress_log!r}, encoding='utf-8')\n"
             "units = [{'unit_id': 'egress-spec:egress-spec-go-vet', 'passed': True, 'log': str(base / 'v.log')},\n"
             "         {'unit_id': 'egress-spec:egress-spec-go-test', 'passed': False, 'exit_code': 2, 'log': str(log)}]\n"
             "(base / 'summary.json').write_text(json.dumps({'units': units, 'diagnostic': []}))\n"
@@ -415,6 +430,16 @@ class LaneBuildingTest(FastFixture):
         self.assertTrue(spec.unit_executor)
         self.assertEqual(spec.unit_summary_subdir, "check-egress-spec")
         self.assertEqual(spec.attribution, ATTRIBUTION_EGRESS_SPEC)
+        self.assertEqual(
+            dict(spec.env),
+            {
+                "GOPROXY": "off",
+                "GOSUMDB": "off",
+                "GONOPROXY": "none",
+                "GOVCS": "*:off",
+                "GOTOOLCHAIN": "local",
+            },
+        )
         self.assertEqual([step.argv for step in lanes["lint"].steps], [step.argv for step in full["lint"].steps])
         self.assertEqual([step.argv for step in lanes["frontend"].steps], [step.argv for step in full["frontend"].steps])
 
@@ -757,6 +782,312 @@ class CommandLineTest(FastFixture):
         run_fast(context, lanes=[Lane("a", (python_step("one", "pass"),))], stream=io.BytesIO(), integration=(True, None))
         with self.assertRaisesRegex(UpstreamMergeError, "状态文件已存在"):
             self.prepare(log_dir=self.out / "second", status_file=context.status_file)
+
+
+class VerifyPreflightDelegationTest(unittest.TestCase):
+    """B2 预检等价委托核验：等价通过；C/T 不一致、包集过滤、标签/GOFLAGS/离线约束漂移、额外 8 包失败一律阻断。"""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.commit = "1" * 40
+        self.tree = "2" * 40
+        self.extra_pkgs = (
+            "cmd/egressruntimedump",
+            "cmd/egresscatalogstage",
+            "cmd/egressprofiledump",
+            "cmd/egressreleasegraphdump",
+            "cmd/egressbindingdump",
+            "cmd/egressconflictinventory",
+            "cmd/egressseal",
+            "cmd/egressscan",
+        )
+
+    def _build_pair(
+        self,
+        *,
+        fast_commit: str | None = None,
+        preflight_go: str | None = "go1.27.5",
+        fast_go: object = None,
+        sidecar_go: str | None = "go1.27.5",
+        fast_goflags: str = "",
+        fast_goproxy: str = "off",
+        sidecar_goproxy: str = "off",
+        sidecar_commit: str | None = None,
+        sidecar_tree: str | None = None,
+        sidecar_tags: str = "default",
+        sidecar_packages: list[str] | None = None,
+        sidecar_command: list[str] | None = None,
+        truncated: bool = False,
+        omit_sidecar: bool = False,
+        tamper_stdout: bool = False,
+        tamper_stderr: bool = False,
+        drop_extra_pkg: str | None = None,
+        fail_extra_pkg: str | None = None,
+        unit_passed: bool = True,
+    ) -> tuple[dict, dict]:
+        from tools.upstream_merge.canonical import sha256_bytes
+
+        lines = [f"ok  \t{MODULE}/internal/officialegress\t1.200s"] if unit_passed else [FROZEN_GO_OUTPUT.strip()]
+        for pkg in self.extra_pkgs:
+            if pkg == drop_extra_pkg:
+                continue
+            if pkg == fail_extra_pkg:
+                lines.append(f"--- FAIL: TestCmd (0.00s)\n    main_test.go:1: fail\nFAIL\nFAIL\t{MODULE}/{pkg}\t0.100s")
+            else:
+                lines.append(f"ok  \t{MODULE}/{pkg}\t0.100s")
+        stdout_text = "\n".join(lines) + "\n"
+        out_path = self.root / "egress-spec-go-test.stdout.log"
+        err_path = self.root / "egress-spec-go-test.stderr.log"
+        out_path.write_text(stdout_text, encoding="utf-8")
+        err_path.write_text("", encoding="utf-8")
+        stdout_sha = sha256_bytes(stdout_text.encode("utf-8"))
+        stderr_sha = sha256_bytes(b"")
+        if tamper_stdout:
+            out_path.write_text(stdout_text + "# tampered\n", encoding="utf-8")
+        if tamper_stderr:
+            err_path.write_text("tampered stderr\n", encoding="utf-8")
+        pkgs = list(fast_lane.REQUIRED_EGRESS_GO_TEST_PACKAGES) if sidecar_packages is None else sidecar_packages
+        sidecar_path = self.root / "egress-spec-go-test.sidecar.json"
+        sidecar_payload = {
+            "schema_version": "egress-spec-go-test-sidecar/v1",
+            "command": sidecar_command or ["go", "test", *pkgs, "-count=1"],
+            "packages": pkgs,
+            "tags": sidecar_tags,
+            "goflags": fast_goflags,
+            "toolchain": {"go": sidecar_go},
+            "offline": {
+                "GOPROXY": sidecar_goproxy,
+                "GOSUMDB": "off",
+                "GONOPROXY": "none",
+                "GOVCS": "*:off",
+                "GOTOOLCHAIN": "local",
+            },
+            "commit": sidecar_commit or fast_commit or self.commit,
+            "tree": sidecar_tree or self.tree,
+            "exit_code": 0 if unit_passed else 1,
+            "truncated": truncated,
+            "stdout": {"path": str(out_path), "sha256": stdout_sha, "bytes": len(stdout_text.encode("utf-8"))},
+            "stderr": {"path": str(err_path), "sha256": stderr_sha, "bytes": 0},
+        }
+        if not omit_sidecar:
+            sidecar_bytes = (json.dumps(sidecar_payload) + "\n").encode("utf-8")
+            sidecar_path.write_bytes(sidecar_bytes)
+            sidecar_entry: dict | None = {
+                "path": str(sidecar_path),
+                "sha256": sha256_bytes(sidecar_bytes),
+                "bytes": len(sidecar_bytes),
+            }
+        else:
+            if sidecar_path.exists():
+                sidecar_path.unlink()
+            sidecar_entry = None
+        unit_row = {
+            "unit_id": "egress-spec:egress-spec-go-test",
+            "passed": unit_passed,
+            "exit_code": 0 if unit_passed else 2,
+            "log": str(out_path),
+        }
+        if sidecar_entry is not None:
+            unit_row["sidecar"] = sidecar_entry
+        summary_path = self.root / "summary.json"
+        summary_path.write_text(
+            json.dumps({
+                "units": [unit_row],
+                "units_not_run": [],
+                "diagnostic": [],
+            }),
+            encoding="utf-8",
+        )
+        # 默认使用与 toolchain.check_toolchain 完全一致的 dict 形态（真实运行形态）。
+        resolved_fast_go = (
+            {"version": "go1.27.5", "command": "go env GOVERSION", "cwd": str(self.root / "backend"), "gotoolchain": "local", "error": None}
+            if fast_go is None
+            else fast_go
+        )
+        preflight = {
+            "checks": [
+                {
+                    "id": "official-egress-tests",
+                    "status": "delegated",
+                    "delegated_to": "egress-spec:egress-spec-go-test",
+                    "commit": self.commit,
+                    "tree": self.tree,
+                    "constraints": {
+                        "packages": list(fast_lane.REQUIRED_EGRESS_GO_TEST_PACKAGES),
+                        "tags": "default",
+                        "goflags": "",
+                        "toolchain": {"go": preflight_go},
+                        "offline": {"GOPROXY": "off", "GOSUMDB": "off", "GONOPROXY": "none", "GOVCS": "*:off", "GOTOOLCHAIN": "local"},
+                    },
+                }
+            ]
+        }
+        fast_status = {
+            "schema_version": FAST_STATUS_SCHEMA,
+            "mode": "fast",
+            "repository": {"root": str(self.root), "commit": fast_commit or self.commit, "tree": self.tree},
+            "environment": {"toolchain": {"go": resolved_fast_go}},
+            "steps": [
+                {
+                    "lane": "egress-spec",
+                    "step": "check-egress-spec",
+                    "status": "passed" if unit_passed else "failed",
+                    "evidence": {
+                        "unit_summary_path": str(summary_path),
+                        "goflags": fast_goflags,
+                        "offline": {"GOPROXY": fast_goproxy, "GOSUMDB": "off", "GONOPROXY": "none", "GOVCS": "*:off", "GOTOOLCHAIN": "local"},
+                    },
+                }
+            ],
+        }
+        return preflight, fast_status
+
+    def test_equivalent_delegation_passes_for_passed_and_pending_ledger(self) -> None:
+        preflight, fast_status = self._build_pair(unit_passed=True)
+        res = fast_lane.verify_preflight_delegation(preflight, fast_status)
+        self.assertEqual(res["result"], "verified")
+        self.assertTrue(res["unit_passed"])
+
+        # 字符串形态（向后兼容）也允许等价通过
+        preflight_str, fast_status_str = self._build_pair(unit_passed=True, fast_go="go1.27.5")
+        self.assertEqual(fast_lane.verify_preflight_delegation(preflight_str, fast_status_str)["result"], "verified")
+
+        preflight2, fast_status2 = self._build_pair(unit_passed=False)
+        res2 = fast_lane.verify_preflight_delegation(preflight2, fast_status2)
+        self.assertEqual(res2["result"], "verified")
+        self.assertEqual(res2["attribution"]["classification"], CLASS_FROZEN_PENDING)
+
+    def test_non_equivalent_delegations_are_blocked(self) -> None:
+        cases = (
+            ("C/T 不一致", {"fast_commit": "9" * 40}, "C/T 绑定"),
+            ("Go 版本不等价（dict 形态）", {"fast_go": {"version": "go1.27.3"}}, "Go 版本"),
+            ("sidecar Go 版本不等价", {"sidecar_go": "go1.27.3"}, "sidecar Go 版本"),
+            ("GOFLAGS 不等价", {"fast_goflags": "-mod=readonly"}, "GOFLAGS"),
+            ("步骤离线约束不等价", {"fast_goproxy": "https://proxy.golang.org"}, "GOPROXY"),
+            ("sidecar 离线约束不等价", {"sidecar_goproxy": "https://proxy.golang.org"}, "sidecar 离线环境变量"),
+            ("sidecar 缺失禁止回退裸日志", {"omit_sidecar": True}, "禁止回退裸日志"),
+            ("sidecar commit 不匹配", {"sidecar_commit": "8" * 40}, "sidecar C/T 绑定"),
+            ("sidecar tree 不匹配", {"sidecar_tree": "7" * 40}, "sidecar C/T 绑定"),
+            ("stdout SHA-256 篡改", {"tamper_stdout": True}, "SHA-256"),
+            ("stderr SHA-256 篡改", {"tamper_stderr": True}, "SHA-256"),
+            ("标签非默认", {"sidecar_tags": "unit"}, "默认标签"),
+            ("包集被过滤", {"sidecar_packages": ["./internal/officialegress/..."]}, "包集被过滤"),
+            ("带 -run 过滤参数", {"sidecar_command": ["go", "test", "-run", "TestOnly", "./internal/officialegress/..."]}, "过滤或非默认标签"),
+            ("输出被截断", {"truncated": True}, "截断"),
+            ("缺少额外 8 包之一", {"drop_extra_pkg": "cmd/egressscan"}, "额外 8 个命令包"),
+            ("额外 8 包之一失败", {"fail_extra_pkg": "cmd/egressseal"}, "额外 8 个命令包"),
+        )
+        for name, kwargs, expected_msg in cases:
+            with self.subTest(name=name):
+                preflight, fast_status = self._build_pair(**kwargs)
+                with self.assertRaisesRegex(UpstreamMergeError, expected_msg):
+                    fast_lane.verify_preflight_delegation(preflight, fast_status)
+
+    def test_real_unit_executor_layout_without_summary_sidecar_key(self) -> None:
+        """兼容真实 unit_executor.py run-commands 布局：summary 单元不含 sidecar 键，由 logs/../units/ 解析并核 record 摘要。"""
+        from tools.upstream_merge.canonical import sha256_bytes
+
+        run_dir = self.root / "executor-run"
+        logs_dir = run_dir / "logs"
+        units_dir = run_dir / "units"
+        logs_dir.mkdir(parents=True)
+        units_dir.mkdir(parents=True)
+        stem = "egress-spec:egress-spec-go-test"
+        unit_log = logs_dir / f"{stem}.log"
+        stdout_path = units_dir / f"{stem}.stdout.log"
+        stderr_path = units_dir / f"{stem}.stderr.log"
+        sidecar_path = units_dir / f"{stem}.sidecar.json"
+        record_path = units_dir / f"{stem}.record.json"
+
+        lines = [f"ok  \t{MODULE}/internal/officialegress\t0.100s"]
+        for pkg in self.extra_pkgs:
+            lines.append(f"ok  \t{MODULE}/{pkg}\t0.100s")
+        stdout_text = "\n".join(lines) + "\n"
+        unit_log.write_text(stdout_text, encoding="utf-8")
+        stdout_path.write_text(stdout_text, encoding="utf-8")
+        stderr_path.write_text("", encoding="utf-8")
+
+        pkgs = list(fast_lane.REQUIRED_EGRESS_GO_TEST_PACKAGES)
+        sidecar_payload = {
+            "schema_version": "egress-spec-go-test-sidecar/v1",
+            "command": ["go", "test", *pkgs, "-count=1"],
+            "packages": pkgs,
+            "tags": "default",
+            "goflags": "",
+            "toolchain": {"go": "go1.27.5"},
+            "offline": {
+                "GOPROXY": "off",
+                "GOSUMDB": "off",
+                "GONOPROXY": "none",
+                "GOVCS": "*:off",
+                "GOTOOLCHAIN": "local",
+            },
+            "commit": self.commit,
+            "tree": self.tree,
+            "exit_code": 0,
+            "truncated": False,
+            "stdout": {
+                "path": str(stdout_path),
+                "sha256": sha256_bytes(stdout_text.encode("utf-8")),
+                "bytes": len(stdout_text.encode("utf-8")),
+            },
+            "stderr": {"path": str(stderr_path), "sha256": sha256_bytes(b""), "bytes": 0},
+        }
+        sidecar_bytes = (json.dumps(sidecar_payload) + "\n").encode("utf-8")
+        sidecar_path.write_bytes(sidecar_bytes)
+
+        record_payload = {
+            "unit_id": stem,
+            "sidecar": {
+                "path": str(sidecar_path),
+                "sha256": sha256_bytes(sidecar_bytes),
+                "bytes": len(sidecar_bytes),
+            },
+        }
+        record_bytes = (json.dumps(record_payload) + "\n").encode("utf-8")
+        record_path.write_bytes(record_bytes)
+
+        summary_path = run_dir / "summary.json"
+        # 故意不包含 "sidecar" 键，与真实 unit_executor.py summarize_commands 输出一致
+        summary_path.write_text(
+            json.dumps({
+                "units": [
+                    {
+                        "unit_id": stem,
+                        "passed": True,
+                        "exit_code": 0,
+                        "log": str(unit_log),
+                        "record_sha256": sha256_bytes(record_bytes),
+                    }
+                ],
+                "units_not_run": [],
+                "diagnostic": [],
+            }),
+            encoding="utf-8",
+        )
+        preflight, fast_status = self._build_pair(unit_passed=True)
+        fast_status["steps"][0]["evidence"]["unit_summary_path"] = str(summary_path)
+        res = fast_lane.verify_preflight_delegation(preflight, fast_status)
+        self.assertEqual(res["result"], "verified")
+
+        # 篡改 record.json 须被 record_sha256 拦截
+        record_path.write_bytes(record_bytes + b" ")
+        with self.assertRaisesRegex(UpstreamMergeError, "record.json 摘要不匹配"):
+            fast_lane.verify_preflight_delegation(preflight, fast_status)
+
+        # 恢复 record.json，篡改 sidecar.json 须被 sidecar 摘要拦截
+        record_path.write_bytes(record_bytes)
+        sidecar_path.write_bytes(sidecar_bytes + b" ")
+        with self.assertRaisesRegex(UpstreamMergeError, "sidecar 文件摘要不匹配"):
+            fast_lane.verify_preflight_delegation(preflight, fast_status)
+
+        # 删除 record.json 且删除 sidecar.json，仍必须拒绝回退裸日志
+        record_path.unlink()
+        sidecar_path.unlink()
+        with self.assertRaisesRegex(UpstreamMergeError, "禁止回退裸日志"):
+            fast_lane.verify_preflight_delegation(preflight, fast_status)
 
 
 if __name__ == "__main__":

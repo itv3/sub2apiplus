@@ -121,7 +121,9 @@ func readUpstreamSourceTransitionGenericNode(path string) (upstreamSourceTransit
 	return node, nil
 }
 
-func validateUpstreamSourceTransitionGenericNode(node upstreamSourceTransitionGenericNode) error {
+// validateUpstreamSourceTransitionGenericNodeStructure 校验节点签发时间、顶层事实、Git tree 与祖先关系、
+// 条目静态约束及路径排序，不核对工作树内源码文件的当前摘要。
+func validateUpstreamSourceTransitionGenericNodeStructure(node upstreamSourceTransitionGenericNode) error {
 	if err := upstreamSourceTransitionGenericIssuedAt(node.SchemaVersion, node.IssuedAtUTC, time.Now()); err != nil {
 		return err
 	}
@@ -155,7 +157,7 @@ func validateUpstreamSourceTransitionGenericNode(node upstreamSourceTransitionGe
 	}
 	paths := make([]string, 0, len(node.Entries))
 	for _, entry := range node.Entries {
-		if err := validateUpstreamSourceTransitionGenericEntry(entry); err != nil {
+		if err := validateUpstreamSourceTransitionGenericEntryStructure(entry); err != nil {
 			return err
 		}
 		paths = append(paths, entry.Path)
@@ -166,7 +168,28 @@ func validateUpstreamSourceTransitionGenericNode(node upstreamSourceTransitionGe
 	return nil
 }
 
-func validateUpstreamSourceTransitionGenericEntry(entry upstreamSourceTransitionGenericEntry) error {
+// validateUpstreamSourceTransitionGenericNodeCurrentDigests 校验工作树内所有登记条目的存在性与当前摘要。
+func validateUpstreamSourceTransitionGenericNodeCurrentDigests(node upstreamSourceTransitionGenericNode) error {
+	return validateUpstreamSourceTransitionGenericNodeCurrentDigestsFromRoot("../../..", node)
+}
+
+func validateUpstreamSourceTransitionGenericNodeCurrentDigestsFromRoot(repoRoot string, node upstreamSourceTransitionGenericNode) error {
+	for _, entry := range node.Entries {
+		if err := validateUpstreamSourceTransitionGenericEntryDigest(repoRoot, entry); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateUpstreamSourceTransitionGenericNode(node upstreamSourceTransitionGenericNode) error {
+	if err := validateUpstreamSourceTransitionGenericNodeStructure(node); err != nil {
+		return err
+	}
+	return validateUpstreamSourceTransitionGenericNodeCurrentDigests(node)
+}
+
+func validateUpstreamSourceTransitionGenericEntryStructure(entry upstreamSourceTransitionGenericEntry) error {
 	if strings.TrimSpace(entry.Path) == "" || filepath.IsAbs(filepath.FromSlash(entry.Path)) ||
 		strings.HasPrefix(filepath.ToSlash(entry.Path), "../") || strings.TrimSpace(entry.Reason) == "" {
 		return errors.New("上游 source-transition 节点条目非法：" + entry.Path)
@@ -191,7 +214,11 @@ func validateUpstreamSourceTransitionGenericEntry(entry upstreamSourceTransition
 	default:
 		return errors.New("上游 source-transition 节点状态非法：" + entry.Path)
 	}
-	currentPath := filepath.Join("../../..", filepath.FromSlash(entry.Path))
+	return nil
+}
+
+func validateUpstreamSourceTransitionGenericEntryDigest(repoRoot string, entry upstreamSourceTransitionGenericEntry) error {
+	currentPath := filepath.Join(repoRoot, filepath.FromSlash(entry.Path))
 	if entry.CurrentSHA256 == nil {
 		if _, err := os.Stat(currentPath); !errors.Is(err, os.ErrNotExist) {
 			return errors.New("上游 source-transition 节点删除路径仍存在：" + entry.Path)
@@ -211,6 +238,13 @@ func validateUpstreamSourceTransitionGenericEntry(entry upstreamSourceTransition
 		return errors.New("上游 source-transition 节点当前摘要不一致：" + entry.Path)
 	}
 	return nil
+}
+
+func validateUpstreamSourceTransitionGenericEntry(entry upstreamSourceTransitionGenericEntry) error {
+	if err := validateUpstreamSourceTransitionGenericEntryStructure(entry); err != nil {
+		return err
+	}
+	return validateUpstreamSourceTransitionGenericEntryDigest("../../..", entry)
 }
 
 // upstreamSourceTransitionGenericIssuedAt 核对签发时间：v3 节点必须写明 UTC 秒级签发时间且不晚于校验时刻，
@@ -261,15 +295,30 @@ func upstreamSourceTransitionGenericGitAncestor(before, after string) error {
 }
 
 func TestUpstreamSourceTransitionNodesAreFrozen(t *testing.T) {
-	for _, path := range upstreamSourceTransitionGenericNodePaths(t) {
+	paths := upstreamSourceTransitionGenericNodePaths(t)
+	nodes := make([]upstreamSourceTransitionGenericNode, 0, len(paths))
+	for _, path := range paths {
 		node, err := readUpstreamSourceTransitionGenericNode(path)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := validateUpstreamSourceTransitionGenericNode(node); err != nil {
-			t.Fatalf("%s：%v", filepath.Base(path), err)
-		}
+		nodes = append(nodes, node)
 	}
+	// 拆分结构校验与工作树当前摘要校验，避免普通文件摘要漂移遮蔽节点结构／Git 绑定错误。
+	t.Run("Structure", func(t *testing.T) {
+		for idx, node := range nodes {
+			if err := validateUpstreamSourceTransitionGenericNodeStructure(node); err != nil {
+				t.Fatalf("%s：%v", filepath.Base(paths[idx]), err)
+			}
+		}
+	})
+	t.Run("CurrentDigests", func(t *testing.T) {
+		for idx, node := range nodes {
+			if err := validateUpstreamSourceTransitionGenericNodeCurrentDigests(node); err != nil {
+				t.Fatalf("%s：%v", filepath.Base(paths[idx]), err)
+			}
+		}
+	})
 }
 
 func TestUpstreamSourceTransitionNodesRejectMutation(t *testing.T) {
@@ -279,37 +328,107 @@ func TestUpstreamSourceTransitionNodesRejectMutation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		mutations := map[string]func(*upstreamSourceTransitionGenericNode){
-			"路径越界": func(n *upstreamSourceTransitionGenericNode) { n.Entries[0].Path = "../越界" },
-			"条目计数": func(n *upstreamSourceTransitionGenericNode) { n.EntryCount++ },
-			"当前摘要": func(n *upstreamSourceTransitionGenericNode) {
-				for index := range n.Entries {
-					if n.Entries[index].CurrentSHA256 != nil {
-						value := hex.EncodeToString(mutatedDigest[:])
-						n.Entries[index].CurrentSHA256 = &value
-						return
+		baseName := filepath.Base(path)
+		// 结构类变异只调用结构校验器并断言精确拒绝原因，不受工作树普通源码漂移干扰。
+		structureMutations := []struct {
+			name        string
+			mutate      func(*upstreamSourceTransitionGenericNode)
+			wantContain string
+		}{
+			{
+				name:        "路径越界",
+				mutate:      func(n *upstreamSourceTransitionGenericNode) { n.Entries[0].Path = "../越界" },
+				wantContain: "上游 source-transition 节点条目非法：../越界",
+			},
+			{
+				name:        "条目计数",
+				mutate:      func(n *upstreamSourceTransitionGenericNode) { n.EntryCount++ },
+				wantContain: "上游 source-transition 节点顶层事实非法",
+			},
+			{
+				name: "签发时间",
+				mutate: func(n *upstreamSourceTransitionGenericNode) {
+					// v2 节点补写签发时间、v3 节点删去签发时间都必须被拒绝。
+					if n.IssuedAtUTC == nil {
+						value := "2026-10-01T00:00:00Z"
+						n.IssuedAtUTC = &value
+					} else {
+						n.IssuedAtUTC = nil
 					}
-				}
+				},
+				wantContain: "签发时间",
 			},
-			"签发时间": func(n *upstreamSourceTransitionGenericNode) {
-				// v2 节点补写签发时间、v3 节点删去签发时间都必须被拒绝。
-				if n.IssuedAtUTC == nil {
-					value := "2026-10-01T00:00:00Z"
-					n.IssuedAtUTC = &value
-				} else {
-					n.IssuedAtUTC = nil
-				}
+			{
+				name:        "当前提交",
+				mutate:      func(n *upstreamSourceTransitionGenericNode) { n.CurrentCommit = n.BaseCommit },
+				wantContain: "上游 source-transition 节点当前 tree 不一致",
 			},
-			"当前提交": func(n *upstreamSourceTransitionGenericNode) { n.CurrentCommit = n.BaseCommit },
 		}
-		for name, mutate := range mutations {
+		for _, tc := range structureMutations {
 			mutated := node
 			mutated.Entries = append([]upstreamSourceTransitionGenericEntry(nil), node.Entries...)
-			mutate(&mutated)
-			if err := validateUpstreamSourceTransitionGenericNode(mutated); err == nil {
-				t.Fatalf("%s 的 %s 变异被错误接受", filepath.Base(path), name)
+			tc.mutate(&mutated)
+			err := validateUpstreamSourceTransitionGenericNodeStructure(mutated)
+			if err == nil || !strings.Contains(err.Error(), tc.wantContain) {
+				t.Fatalf("%s 的 %s 变异未命中期望拒绝原因（want=%q errNil=%v）", baseName, tc.name, tc.wantContain, err == nil)
 			}
 		}
+
+		// 摘要类变异在隔离的临时仓库根目录里仅验证被篡改的条目，精确命中该路径的当前摘要校验失败。
+		var targetEntry upstreamSourceTransitionGenericEntry
+		targetIdx := -1
+		for idx, entry := range node.Entries {
+			if entry.CurrentSHA256 != nil {
+				targetEntry = entry
+				targetIdx = idx
+				break
+			}
+		}
+		if targetIdx < 0 {
+			t.Fatalf("%s 缺少带 CurrentSHA256 的条目", baseName)
+		}
+		fakeRoot := t.TempDir()
+		targetFile := filepath.Join(fakeRoot, filepath.FromSlash(targetEntry.Path))
+		if err := os.MkdirAll(filepath.Dir(targetFile), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(targetFile, []byte("synthetic-generic-node-"+baseName), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		tampered := hex.EncodeToString(mutatedDigest[:])
+		tamperedEntry := targetEntry
+		tamperedEntry.CurrentSHA256 = &tampered
+		digestErr := validateUpstreamSourceTransitionGenericEntryDigest(fakeRoot, tamperedEntry)
+		wantDigestErr := "上游 source-transition 节点当前摘要不一致" + "：" + targetEntry.Path
+		if digestErr == nil || digestErr.Error() != wantDigestErr {
+			t.Fatalf("%s 的当前摘要变异未精确命中目标条目（target=%q errNil=%v）", baseName, targetEntry.Path, digestErr == nil)
+		}
+
+		// 反例验证：同一隔离目录与同一节点同时注入普通源码摘要漂移和结构变异，确认两类失败各自独立报出且互不吞掉。
+		t.Run("DriftDoesNotMaskStructureMutation/"+baseName, func(t *testing.T) {
+			driftRoot := t.TempDir()
+			driftedFile := filepath.Join(driftRoot, filepath.FromSlash(targetEntry.Path))
+			if err := os.MkdirAll(filepath.Dir(driftedFile), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(driftedFile, []byte("drifted-generic-node-"+baseName), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			mutated := node
+			mutated.Entries = append([]upstreamSourceTransitionGenericEntry(nil), node.Entries...)
+			mutated.Entries[targetIdx].Status = "X"
+
+			driftErr := validateUpstreamSourceTransitionGenericNodeCurrentDigestsFromRoot(driftRoot, mutated)
+			if driftErr == nil || driftErr.Error() != wantDigestErr {
+				t.Fatalf("%s 隔离目录未独立命中目标条目的摘要校验失败（target=%q errNil=%v）", baseName, targetEntry.Path, driftErr == nil)
+			}
+			wantStructErr := "上游 source-transition 节点状态非法：" + targetEntry.Path
+			structErr := validateUpstreamSourceTransitionGenericNodeStructure(mutated)
+			if structErr == nil || structErr.Error() != wantStructErr {
+				t.Fatalf("%s 在存在摘要漂移同时未独立命中状态非法拒绝原因（target=%q errNil=%v）", baseName, targetEntry.Path, structErr == nil)
+			}
+		})
 	}
 }
 

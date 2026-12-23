@@ -29,7 +29,8 @@ type claudeFWGThreeModelAcceptanceAttemptReceipt struct {
 	Result               string                              `json:"result"`
 }
 
-func loadClaudeFWGThreeModelAcceptanceAttempt() (
+// parseClaudeFWGThreeModelAcceptanceAttempt 读取并校验收据顶层事实、身份、矩阵结果与静态条目结构，不校验当前工作树文档摘要。
+func parseClaudeFWGThreeModelAcceptanceAttempt() (
 	claudeFWGThreeModelAcceptanceAttemptReceipt,
 	error,
 ) {
@@ -55,7 +56,21 @@ func loadClaudeFWGThreeModelAcceptanceAttempt() (
 	if err := validateClaudeFWGThreeModelAcceptanceResult(receipt); err != nil {
 		return receipt, err
 	}
-	if err := validateClaudeFWGThreeModelAcceptanceTransition(receipt); err != nil {
+	if err := validateClaudeFWGThreeModelAcceptanceTransitionStructure(receipt); err != nil {
+		return receipt, err
+	}
+	return receipt, nil
+}
+
+func loadClaudeFWGThreeModelAcceptanceAttempt() (
+	claudeFWGThreeModelAcceptanceAttemptReceipt,
+	error,
+) {
+	receipt, err := parseClaudeFWGThreeModelAcceptanceAttempt()
+	if err != nil {
+		return receipt, err
+	}
+	if err := validateClaudeFWGThreeModelAcceptanceTransitionCurrentDigest(receipt.Transitions[0]); err != nil {
 		return receipt, err
 	}
 	return receipt, nil
@@ -208,7 +223,8 @@ func validateClaudeFWGThreeModelAcceptanceResult(
 	return nil
 }
 
-func validateClaudeFWGThreeModelAcceptanceTransition(
+// validateClaudeFWGThreeModelAcceptanceTransitionStructure 校验前序收据与文档 transition 静态字段，不校验工作树文档当前摘要。
+func validateClaudeFWGThreeModelAcceptanceTransitionStructure(
 	receipt claudeFWGThreeModelAcceptanceAttemptReceipt,
 ) error {
 	prior := receipt.Prior[0]
@@ -230,15 +246,31 @@ func validateClaudeFWGThreeModelAcceptanceTransition(
 		strings.TrimSpace(transition.Reason) == "" {
 		return errors.New("Claude 三模型验收尝试文档 transition 非法")
 	}
+	return nil
+}
+
+// validateClaudeFWGThreeModelAcceptanceTransitionCurrentDigest 校验工作树内文档的当前摘要。
+func validateClaudeFWGThreeModelAcceptanceTransitionCurrentDigest(
+	transition changeset4SourceTransitionEntry,
+) error {
 	raw, err := os.ReadFile(filepath.Join("../../..", filepath.FromSlash(transition.Path)))
 	currentDigest := claudeFWGCountTokensDigest(raw)
 	if err != nil || currentDigest != transition.ToSHA256 &&
 		!claudeFWGThreeModelAcceptanceSupersedes(
 			transition.Path, transition.ToSHA256, currentDigest,
 		) {
-		return errors.New("Claude 三模型验收尝试文档 transition 当前摘要不一致")
+		return errors.New("Claude 三模型验收尝试文档 transition 当前摘要不一致：" + transition.Path)
 	}
 	return nil
+}
+
+func validateClaudeFWGThreeModelAcceptanceTransition(
+	receipt claudeFWGThreeModelAcceptanceAttemptReceipt,
+) error {
+	if err := validateClaudeFWGThreeModelAcceptanceTransitionStructure(receipt); err != nil {
+		return err
+	}
+	return validateClaudeFWGThreeModelAcceptanceTransitionCurrentDigest(receipt.Transitions[0])
 }
 
 func claudeFWGThreeModelAcceptanceAttemptSupersedes(
@@ -263,7 +295,14 @@ func claudeFWGThreeModelAcceptanceAttemptSupersedes(
 }
 
 func TestClaudeFWGThreeModelAcceptanceAttemptIsFrozen(t *testing.T) {
-	if _, err := loadClaudeFWGThreeModelAcceptanceAttempt(); err != nil {
+	receipt, err := parseClaudeFWGThreeModelAcceptanceAttempt()
+	if err != nil {
 		t.Fatal(err)
 	}
+	// 拆分工作树文档当前摘要校验，使收据静态事实校验与普通文档漂移彼此隔离。
+	t.Run("CurrentDigests", func(t *testing.T) {
+		if err := validateClaudeFWGThreeModelAcceptanceTransitionCurrentDigest(receipt.Transitions[0]); err != nil {
+			t.Fatal(err)
+		}
+	})
 }

@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -52,8 +54,13 @@ type codexModelsUnwiredTransportRetirementReceipt struct {
 	Verification      []string `json:"verification"`
 }
 
-func TestCodexModelsUnwiredTransportRetirementReceiptAndSourceExtinction(t *testing.T) {
-	receiptPath := "../../../docs/egress/maintenance/codex-models-unwired-transport-retirement.json"
+// readCodexModelsUnwiredTransportRetirementReceipt 仅校验不可变退休收据文件自身摘要与结构事实，不核对工作树源码摘要。
+func readCodexModelsUnwiredTransportRetirementReceipt(
+	t *testing.T,
+	repoRoot string,
+) codexModelsUnwiredTransportRetirementReceipt {
+	t.Helper()
+	receiptPath := filepath.Join(repoRoot, "docs/egress/maintenance/codex-models-unwired-transport-retirement.json")
 	raw, err := os.ReadFile(receiptPath)
 	if err != nil {
 		t.Fatal(err)
@@ -91,31 +98,40 @@ func TestCodexModelsUnwiredTransportRetirementReceiptAndSourceExtinction(t *test
 		len(receipt.Verification) != 6 {
 		t.Fatalf("Codex Models unwired transport 退休收据事实不完整：%+v", receipt)
 	}
+	for _, transition := range receipt.SourceTransitions {
+		if transition.Path == "" || transition.FromSHA256 == "" ||
+			transition.ToSHA256 == "" || transition.Reason == "" {
+			t.Fatalf("Codex Models unwired transport 源码 transition 不完整：%+v", transition)
+		}
+	}
+	return receipt
+}
 
-	repoRoot := filepath.Clean("../../..")
+// checkCodexModelsUnwiredTransportRetirementSourceDigests 校验工作树内对应源码的摘要及追加式 transition 承接。
+func checkCodexModelsUnwiredTransportRetirementSourceDigests(
+	closureRepoRoot string,
+	sourceRepoRoot string,
+	receipt codexModelsUnwiredTransportRetirementReceipt,
+) error {
 	closureRaw, err := os.ReadFile(filepath.Join(
-		repoRoot,
+		closureRepoRoot,
 		"docs/egress/maintenance/compatibility-code-retirement-closure.json",
 	))
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
 	var closure compatibilityCodeRetirementClosure
 	if err := json.Unmarshal(closureRaw, &closure); err != nil {
-		t.Fatal(err)
+		return err
 	}
 	laterTransitions := make(map[string]compatibilityClosureSourceTransition)
 	for _, transition := range closure.SourceTransitions {
 		laterTransitions[transition.Path] = transition
 	}
 	for _, transition := range receipt.SourceTransitions {
-		if transition.Path == "" || transition.FromSHA256 == "" ||
-			transition.ToSHA256 == "" || transition.Reason == "" {
-			t.Fatalf("Codex Models unwired transport 源码 transition 不完整：%+v", transition)
-		}
-		source, readErr := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(transition.Path)))
+		source, readErr := os.ReadFile(filepath.Join(sourceRepoRoot, filepath.FromSlash(transition.Path)))
 		if readErr != nil {
-			t.Fatal(readErr)
+			return readErr
 		}
 		got := codexModelsUnwiredTransportRetirementDigest(source)
 		if got == transition.ToSHA256 {
@@ -131,10 +147,14 @@ func TestCodexModelsUnwiredTransportRetirementReceiptAndSourceExtinction(t *test
 				!upstreamV0180EgressPrerequisiteTransitionSupersedesService(
 					transition.Path, later.ToSHA256, got,
 				)) {
-			t.Fatalf("Codex Models unwired transport 源码摘要没有形成追加式 transition：path=%s got=%s prior=%s later=%+v", transition.Path, got, transition.ToSHA256, later)
+			return fmt.Errorf("Codex Models unwired transport 源码摘要没有形成追加式 transition：path=%s got=%s prior=%s later=%+v", transition.Path, got, transition.ToSHA256, later)
 		}
 	}
+	return nil
+}
 
+// checkCodexModelsUnwiredTransportRetirementSourceExtinction 校验已退休符号灭绝、保留语义与零网络负例闭环。
+func checkCodexModelsUnwiredTransportRetirementSourceExtinction(repoRoot string) error {
 	backendRoot := filepath.Join(repoRoot, "backend")
 	if err := filepath.WalkDir(backendRoot, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -148,16 +168,16 @@ func TestCodexModelsUnwiredTransportRetirementReceiptAndSourceExtinction(t *test
 			return readErr
 		}
 		if bytes.Contains(source, []byte("doCodexModelsUnwiredTestTransport")) {
-			t.Fatalf("已退休 Codex Models unwired transport 重新进入生产源码：%s", path)
+			return fmt.Errorf("已退休 Codex Models unwired transport 重新进入生产源码：%s", path)
 		}
 		return nil
 	}); err != nil {
-		t.Fatal(err)
+		return err
 	}
 
-	productionSource, err := os.ReadFile("openai_codex_models_service.go")
+	productionSource, err := os.ReadFile(filepath.Join(repoRoot, "backend/internal/service/openai_codex_models_service.go"))
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
 	for _, retained := range [][]byte{
 		[]byte("OPENAI_CODEX_MODELS_UPSTREAM_NOT_CONFIGURED"),
@@ -165,20 +185,73 @@ func TestCodexModelsUnwiredTransportRetirementReceiptAndSourceExtinction(t *test
 		[]byte("doOpenAIAPIKeyHTTPTransport("),
 	} {
 		if !bytes.Contains(productionSource, retained) {
-			t.Fatalf("Codex Models unwired transport 退休误删必须保留的语义：%s", retained)
+			return fmt.Errorf("Codex Models unwired transport 退休误删必须保留的语义：%s", retained)
 		}
 	}
 	if bytes.Contains(productionSource, []byte("httpclient.GetClient(")) {
-		t.Fatal("Codex Models 生产源码仍可自行创建绕过统一 transport 的 httpclient")
+		return errors.New("Codex Models 生产源码仍可自行创建绕过统一 transport 的 httpclient")
 	}
 
-	testSource, err := os.ReadFile("openai_codex_models_service_test.go")
+	testSource, err := os.ReadFile(filepath.Join(repoRoot, "backend/internal/service/openai_codex_models_service_test.go"))
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
 	if !bytes.Contains(testSource, []byte("TestFetchCodexModelsManifestMissingHTTPUpstreamFailsClosedWithoutNetwork")) ||
 		!bytes.Contains(testSource, []byte("networkRequests.Load()")) {
-		t.Fatal("Codex Models 缺失 HTTPUpstream 的零网络请求负例未保持闭环")
+		return errors.New("Codex Models 缺失 HTTPUpstream 的零网络请求负例未保持闭环")
+	}
+	return nil
+}
+
+func TestCodexModelsUnwiredTransportRetirementReceiptAndSourceExtinction(t *testing.T) {
+	repoRoot := filepath.Clean("../../..")
+	receipt := readCodexModelsUnwiredTransportRetirementReceipt(t, repoRoot)
+
+	// 拆分为互不遮蔽的子测试：工作树源码摘要漂移不得阻断退休符号灭绝与零网络负例闭环断言。
+	t.Run("SourceDigests", func(t *testing.T) {
+		if err := checkCodexModelsUnwiredTransportRetirementSourceDigests(repoRoot, repoRoot, receipt); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("SourceExtinction", func(t *testing.T) {
+		if err := checkCodexModelsUnwiredTransportRetirementSourceExtinction(repoRoot); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestCodexModelsUnwiredTransportRetirementDriftDoesNotMaskExtinctionFailure(t *testing.T) {
+	repoRoot := filepath.Clean("../../..")
+	receipt := readCodexModelsUnwiredTransportRetirementReceipt(t, repoRoot)
+
+	fakeRoot := t.TempDir()
+	for _, transition := range receipt.SourceTransitions {
+		target := filepath.Join(fakeRoot, filepath.FromSlash(transition.Path))
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(transition.Path)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if transition.Path == "backend/internal/service/openai_codex_models_service.go" {
+			raw = append(append([]byte(nil), raw...), []byte("\n// drift-and-regression doCodexModelsUnwiredTestTransport\n")...)
+		}
+		if err := os.WriteFile(target, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	targetPath := "backend/internal/service/openai_codex_models_service.go"
+	wantDigestPrefix := "Codex Models unwired transport 源码摘要没有形成追加式 transition" + "：path=" + targetPath
+	digestErr := checkCodexModelsUnwiredTransportRetirementSourceDigests(repoRoot, fakeRoot, receipt)
+	if digestErr == nil || !strings.Contains(digestErr.Error(), wantDigestPrefix) ||
+		strings.Contains(digestErr.Error(), "已退休") {
+		t.Fatalf("期望独立命中目标文件的源码摘要校验失败（target=%q errNil=%v）", targetPath, digestErr == nil)
+	}
+	extinctionErr := checkCodexModelsUnwiredTransportRetirementSourceExtinction(fakeRoot)
+	if extinctionErr == nil || !strings.Contains(extinctionErr.Error(), "已退休 Codex Models unwired transport 重新进入生产源码：") {
+		t.Fatalf("期望在摘要漂移同时独立命中退休符号回归（errNil=%v）", extinctionErr == nil)
 	}
 }
 

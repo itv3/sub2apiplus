@@ -3,7 +3,7 @@
 EGRESS_BOOTSTRAP_COMMIT := 38a9929eac35a39c86de2f27de8f7a805d7dae52
 EGRESS_BOOTSTRAP_BASELINE := $(CURDIR)/docs/egress/foundation/sink-baseline.json
 EGRESS_BOOTSTRAP_SUPPLEMENTS := $(CURDIR)/docs/egress/lifecycle/pre-bootstrap-supplements.json
-EGRESS_REMOVAL_RECEIPTS := $(CURDIR)/docs/egress/release/removal-receipts.json,$(CURDIR)/docs/egress/migration/removal-receipts.json,$(CURDIR)/docs/egress/consolidation/removal-receipts.json,$(CURDIR)/docs/egress/maintenance/removal-receipts.json,$(CURDIR)/backend/internal/officialegress/catalogdata/maintenance-removal-receipts.json
+EGRESS_REMOVAL_RECEIPTS := $(CURDIR)/docs/egress/release/removal-receipts.json,$(CURDIR)/docs/egress/migration/removal-receipts.json,$(CURDIR)/docs/egress/consolidation/removal-receipts.json,$(CURDIR)/docs/egress/maintenance/removal-receipts.json,$(CURDIR)/backend/internal/officialegress/catalogdata/maintenance-removal-receipts.json,$(CURDIR)/backend/egressdata/upstream-refactor-removals.json
 EGRESS_MIGRATION_RECEIPTS := $(CURDIR)/docs/egress/lifecycle/migration-receipts.json,$(CURDIR)/docs/egress/migration/migration-receipts.json
 # bootstrap 回放使用完整追加式收据链：历史源码中的已退休候选仍须证明存在，
 # 但分类结论由对应 RemovalReceipt 冻结，不能要求当前 scanner 永久保留旧规则。
@@ -296,16 +296,20 @@ egress-spec-go-vet:
 		./cmd/egressscan/
 
 egress-spec-go-test:
-	@cd backend && go test \
-		./internal/officialegress/... \
-		./cmd/egressruntimedump/ \
-		./cmd/egresscatalogstage/ \
-		./cmd/egressprofiledump/ \
-		./cmd/egressreleasegraphdump/ \
-		./cmd/egressbindingdump/ \
-		./cmd/egressconflictinventory/ \
-		./cmd/egressseal/ \
-		./cmd/egressscan/ -count=1
+	@cd backend && if [ -n "$$UNIT_EXECUTOR_SIDECAR" ]; then \
+		PYTHONDONTWRITEBYTECODE=1 python3 -B -c 'import hashlib, json, os, subprocess, sys; pkgs = ["./internal/officialegress/...", "./cmd/egressruntimedump/", "./cmd/egresscatalogstage/", "./cmd/egressprofiledump/", "./cmd/egressreleasegraphdump/", "./cmd/egressbindingdump/", "./cmd/egressconflictinventory/", "./cmd/egressseal/", "./cmd/egressscan/"]; cmd = ["go", "test", *pkgs, "-count=1"]; sidecar = os.environ["UNIT_EXECUTOR_SIDECAR"]; base = sidecar[:-len(".sidecar.json")] if sidecar.endswith(".sidecar.json") else sidecar; out_p, err_p = base + ".stdout.log", base + ".stderr.log"; os.makedirs(os.path.dirname(sidecar) or ".", exist_ok=True); p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE); open(out_p, "wb").write(p.stdout); open(err_p, "wb").write(p.stderr); sys.stdout.buffer.write(p.stdout); sys.stderr.buffer.write(p.stderr); go_ver = subprocess.run(["go", "env", "GOVERSION"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True).stdout.strip(); commit = subprocess.run(["git", "rev-parse", "HEAD"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True).stdout.strip(); tree = subprocess.run(["git", "rev-parse", "HEAD^{tree}"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True).stdout.strip(); payload = {"schema_version": "egress-spec-go-test-sidecar/v1", "command": cmd, "packages": pkgs, "tags": "default", "goflags": os.environ.get("GOFLAGS", ""), "toolchain": {"go": go_ver}, "offline": {k: os.environ.get(k, "") for k in ("GOPROXY", "GOSUMDB", "GONOPROXY", "GOVCS", "GOTOOLCHAIN")}, "commit": commit, "tree": tree, "exit_code": p.returncode, "truncated": False, "stdout": {"path": out_p, "sha256": hashlib.sha256(p.stdout).hexdigest(), "bytes": len(p.stdout)}, "stderr": {"path": err_p, "sha256": hashlib.sha256(p.stderr).hexdigest(), "bytes": len(p.stderr)}}; open(sidecar, "w", encoding="utf-8").write(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"); sys.exit(p.returncode)'; \
+	else \
+		go test \
+			./internal/officialegress/... \
+			./cmd/egressruntimedump/ \
+			./cmd/egresscatalogstage/ \
+			./cmd/egressprofiledump/ \
+			./cmd/egressreleasegraphdump/ \
+			./cmd/egressbindingdump/ \
+			./cmd/egressconflictinventory/ \
+			./cmd/egressseal/ \
+			./cmd/egressscan/ -count=1; \
+	fi
 
 # 36 文件冲突 inventory 是旧基线下的历史收缩证据，由下面四个 conflict transition 检查固定原文与摘要。
 # 当前源码闭集改由 §3.5 的 v0.1.177 路径复算覆盖，禁止再用旧基线重建并改写历史快照。

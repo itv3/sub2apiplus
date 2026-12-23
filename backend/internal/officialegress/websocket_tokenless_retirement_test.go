@@ -5,9 +5,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -33,8 +36,10 @@ type websocketTokenlessRetirementReceipt struct {
 	Verification      []string `json:"verification"`
 }
 
-func TestWebSocketTokenlessCompatibilityRetirementReceiptAndSourceExtinction(t *testing.T) {
-	receiptPath := "../../../docs/egress/maintenance/websocket-tokenless-compat-retirement.json"
+// readWebSocketTokenlessRetirementReceipt 仅校验不可变退休收据文件自身摘要与结构事实，不核对当前工作树源码摘要。
+func readWebSocketTokenlessRetirementReceipt(t *testing.T, repoRoot string) websocketTokenlessRetirementReceipt {
+	t.Helper()
+	receiptPath := filepath.Join(repoRoot, "docs/egress/maintenance/websocket-tokenless-compat-retirement.json")
 	raw, err := os.ReadFile(receiptPath)
 	if err != nil {
 		t.Fatal(err)
@@ -60,33 +65,111 @@ func TestWebSocketTokenlessCompatibilityRetirementReceiptAndSourceExtinction(t *
 		len(receipt.AllowedWireDeltas) != 0 || len(receipt.Verification) != 6 {
 		t.Fatalf("WS 无 token 兼容退休收据事实不完整：%+v", receipt)
 	}
-
-	repoRoot := filepath.Clean("../../..")
-	productionSources := make([]byte, 0)
 	for _, transition := range receipt.SourceTransitions {
 		if transition.Path == "" || transition.FromSHA256 == "" || transition.ToSHA256 == "" || transition.Reason == "" {
 			t.Fatalf("WS 无 token 兼容源码 transition 不完整：%+v", transition)
 		}
-		source, readErr := os.ReadFile(filepath.Join(repoRoot, transition.Path))
+	}
+	return receipt
+}
+
+// checkWebSocketTokenlessRetirementSourceDigests 校验工作树内对应生产源码的摘要及后继承接。
+func checkWebSocketTokenlessRetirementSourceDigests(
+	t *testing.T,
+	repoRoot string,
+	receipt websocketTokenlessRetirementReceipt,
+) error {
+	t.Helper()
+	for _, transition := range receipt.SourceTransitions {
+		source, readErr := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(transition.Path)))
 		if readErr != nil {
-			t.Fatal(readErr)
+			return readErr
 		}
 		sourceSum := sha256.Sum256(source)
 		if got := hex.EncodeToString(sourceSum[:]); got != transition.ToSHA256 &&
 			!websocketRetirementTransitionSuperseded(t, transition.Path, transition.ToSHA256, got) {
-			t.Fatalf("WS 无 token 兼容源码摘要漂移：path=%s got=%s want=%s", transition.Path, got, transition.ToSHA256)
+			return fmt.Errorf("WS 无 token 兼容源码摘要漂移：path=%s got=%s want=%s", transition.Path, got, transition.ToSHA256)
+		}
+	}
+	return nil
+}
+
+// checkWebSocketTokenlessRetirementSourceExtinction 校验已退休符号灭绝与必须保留的 fail-close 产品语义。
+func checkWebSocketTokenlessRetirementSourceExtinction(
+	repoRoot string,
+	receipt websocketTokenlessRetirementReceipt,
+) error {
+	productionSources := make([]byte, 0)
+	for _, transition := range receipt.SourceTransitions {
+		source, readErr := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(transition.Path)))
+		if readErr != nil {
+			return readErr
 		}
 		productionSources = append(productionSources, source...)
 	}
 	for _, symbol := range receipt.RetiredSymbols {
 		if bytes.Contains(productionSources, []byte(symbol)) {
-			t.Fatalf("已退休 WS 无 token 兼容符号重新进入生产源码：%s", symbol)
+			return fmt.Errorf("已退休 WS 无 token 兼容符号重新进入生产源码：%s", symbol)
 		}
 	}
 	if !bytes.Contains(productionSources, []byte("metadata.Token == nil")) ||
 		!bytes.Contains(productionSources, []byte(`if req.SinkID != ""`)) ||
 		!bytes.Contains(productionSources, []byte("TokenBoundAcquire")) {
-		t.Fatal("WS 无 token 兼容退休误删 fail-close 或必须保留的产品语义")
+		return errors.New("WS 无 token 兼容退休误删 fail-close 或必须保留的产品语义")
+	}
+	return nil
+}
+
+func TestWebSocketTokenlessCompatibilityRetirementReceiptAndSourceExtinction(t *testing.T) {
+	repoRoot := filepath.Clean("../../..")
+	receipt := readWebSocketTokenlessRetirementReceipt(t, repoRoot)
+
+	// 拆分为互不遮蔽的子测试：工作树源码摘要漂移不得阻断退休符号与保留语义断言。
+	t.Run("SourceDigests", func(t *testing.T) {
+		if err := checkWebSocketTokenlessRetirementSourceDigests(t, repoRoot, receipt); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("SourceExtinction", func(t *testing.T) {
+		if err := checkWebSocketTokenlessRetirementSourceExtinction(repoRoot, receipt); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestWebSocketTokenlessCompatibilityRetirementDriftDoesNotMaskExtinctionFailure(t *testing.T) {
+	repoRoot := filepath.Clean("../../..")
+	receipt := readWebSocketTokenlessRetirementReceipt(t, repoRoot)
+
+	// 在临时仓库根目录同时制造普通源码摘要漂移与已退休符号回归，验证两类失败各自独立报出。
+	fakeRoot := t.TempDir()
+	for idx, transition := range receipt.SourceTransitions {
+		target := filepath.Join(fakeRoot, filepath.FromSlash(transition.Path))
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(transition.Path)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if idx == 0 {
+			raw = append(append([]byte(nil), raw...), []byte("\n// drift-and-regression "+receipt.RetiredSymbols[0]+"\n")...)
+		}
+		if err := os.WriteFile(target, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	targetPath := receipt.SourceTransitions[0].Path
+	wantDigestPrefix := "WS 无 token 兼容源码摘要漂移" + "：path=" + targetPath
+	digestErr := checkWebSocketTokenlessRetirementSourceDigests(t, fakeRoot, receipt)
+	if digestErr == nil || !strings.Contains(digestErr.Error(), wantDigestPrefix) ||
+		strings.Contains(digestErr.Error(), "已退休") {
+		t.Fatalf("期望独立命中目标文件的源码摘要校验失败（target=%q errNil=%v）", targetPath, digestErr == nil)
+	}
+	extinctionErr := checkWebSocketTokenlessRetirementSourceExtinction(fakeRoot, receipt)
+	if extinctionErr == nil || !strings.Contains(extinctionErr.Error(), "已退休 WS 无 token 兼容符号重新进入生产源码：") {
+		t.Fatalf("期望在摘要漂移同时独立命中退休符号回归（errNil=%v）", extinctionErr == nil)
 	}
 }
 

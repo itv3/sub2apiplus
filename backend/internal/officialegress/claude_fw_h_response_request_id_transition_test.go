@@ -73,7 +73,8 @@ func readClaudeFWHResponseRequestIDReceipt(
 	return receipt, raw, nil
 }
 
-func validateClaudeFWHResponseRequestIDReceipt(
+// validateClaudeFWHResponseRequestIDReceiptStructure 校验收据顶层事实、Release、安全边界、前序与条目静态结构，不校验工作树源码当前摘要。
+func validateClaudeFWHResponseRequestIDReceiptStructure(
 	receipt claudeFWHResponseRequestIDReceipt,
 	raw []byte,
 	testTransition bool,
@@ -152,16 +153,6 @@ func validateClaudeFWHResponseRequestIDReceipt(
 			testTransition != strings.HasSuffix(transition.Path, "_test.go") {
 			return errors.New("Claude request-id transition 条目非法")
 		}
-		target, err := os.ReadFile(filepath.Join(
-			"../../..", filepath.FromSlash(transition.Path),
-		))
-		currentDigest := claudeFWHSourceDigest(target)
-		if err != nil || currentDigest != transition.ToSHA256 &&
-			!claudePersonaReleaseCatalogTransitionSupersedes(
-				transition.Path, transition.ToSHA256, currentDigest,
-			) {
-			return errors.New("Claude request-id transition 当前摘要不一致")
-		}
 		paths = append(paths, transition.Path)
 	}
 	if !slices.IsSorted(paths) || len(paths) != len(slices.Compact(paths)) {
@@ -170,7 +161,37 @@ func validateClaudeFWHResponseRequestIDReceipt(
 	return nil
 }
 
-func loadClaudeFWHResponseRequestIDReceipts() (
+// validateClaudeFWHResponseRequestIDCurrentDigests 校验工作树内全部登记文件的当前摘要。
+func validateClaudeFWHResponseRequestIDCurrentDigests(
+	transitions []changeset4SourceTransitionEntry,
+) error {
+	for _, transition := range transitions {
+		target, err := os.ReadFile(filepath.Join(
+			"../../..", filepath.FromSlash(transition.Path),
+		))
+		currentDigest := claudeFWHSourceDigest(target)
+		if err != nil || currentDigest != transition.ToSHA256 &&
+			!claudePersonaReleaseCatalogTransitionSupersedes(
+				transition.Path, transition.ToSHA256, currentDigest,
+			) {
+			return errors.New("Claude request-id transition 当前摘要不一致：" + transition.Path)
+		}
+	}
+	return nil
+}
+
+func validateClaudeFWHResponseRequestIDReceipt(
+	receipt claudeFWHResponseRequestIDReceipt,
+	raw []byte,
+	testTransition bool,
+) error {
+	if err := validateClaudeFWHResponseRequestIDReceiptStructure(receipt, raw, testTransition); err != nil {
+		return err
+	}
+	return validateClaudeFWHResponseRequestIDCurrentDigests(receipt.Transitions)
+}
+
+func parseClaudeFWHResponseRequestIDReceipts() (
 	[]claudeFWHResponseRequestIDReceipt,
 	error,
 ) {
@@ -184,12 +205,31 @@ func loadClaudeFWHResponseRequestIDReceipts() (
 	receipts := make([]claudeFWHResponseRequestIDReceipt, 0, len(items))
 	for _, item := range items {
 		receipt, raw, err := readClaudeFWHResponseRequestIDReceipt(item.path)
-		if err != nil || validateClaudeFWHResponseRequestIDReceipt(
+		if err != nil {
+			return nil, err
+		}
+		if err := validateClaudeFWHResponseRequestIDReceiptStructure(
 			receipt, raw, item.test,
-		) != nil {
-			return nil, errors.New("Claude request-id transition 无法验证")
+		); err != nil {
+			return nil, err
 		}
 		receipts = append(receipts, receipt)
+	}
+	return receipts, nil
+}
+
+func loadClaudeFWHResponseRequestIDReceipts() (
+	[]claudeFWHResponseRequestIDReceipt,
+	error,
+) {
+	receipts, err := parseClaudeFWHResponseRequestIDReceipts()
+	if err != nil {
+		return nil, err
+	}
+	for _, receipt := range receipts {
+		if err := validateClaudeFWHResponseRequestIDCurrentDigests(receipt.Transitions); err != nil {
+			return nil, err
+		}
 	}
 	return receipts, nil
 }
@@ -221,7 +261,16 @@ func claudeFWHResponseRequestIDTransitionSupersedes(
 }
 
 func TestClaudeFWHResponseRequestIDTransitionsAreFrozen(t *testing.T) {
-	if _, err := loadClaudeFWHResponseRequestIDReceipts(); err != nil {
+	receipts, err := parseClaudeFWHResponseRequestIDReceipts()
+	if err != nil {
 		t.Fatal(err)
 	}
+	// 拆分工作树文件当前摘要校验，确保两份收据的结构与安全边界校验不被普通摘要漂移遮蔽。
+	t.Run("CurrentDigests", func(t *testing.T) {
+		for _, receipt := range receipts {
+			if err := validateClaudeFWHResponseRequestIDCurrentDigests(receipt.Transitions); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
 }

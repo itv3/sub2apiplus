@@ -148,7 +148,8 @@ type claudeFWGThreeModelAcceptanceReceipt struct {
 	Result               string `json:"result"`
 }
 
-func loadClaudeFWGThreeModelAcceptance() (
+// parseClaudeFWGThreeModelAcceptance 读取并校验收据顶层事实、身份、历史静态结构、覆盖、运行证据与安全边界，不校验工作树源码当前摘要。
+func parseClaudeFWGThreeModelAcceptance() (
 	claudeFWGThreeModelAcceptanceReceipt,
 	error,
 ) {
@@ -170,7 +171,7 @@ func loadClaudeFWGThreeModelAcceptance() (
 	}
 	for _, validate := range []func(claudeFWGThreeModelAcceptanceReceipt) error{
 		validateClaudeFWGThreeModelFinalAcceptanceIdentity,
-		validateClaudeFWGThreeModelAcceptanceHistory,
+		validateClaudeFWGThreeModelAcceptanceHistoryStructure,
 		validateClaudeFWGThreeModelAcceptanceCoverage,
 		validateClaudeFWGThreeModelAcceptanceRuntime,
 		validateClaudeFWGThreeModelAcceptanceSafety,
@@ -178,6 +179,20 @@ func loadClaudeFWGThreeModelAcceptance() (
 		if err := validate(receipt); err != nil {
 			return receipt, err
 		}
+	}
+	return receipt, nil
+}
+
+func loadClaudeFWGThreeModelAcceptance() (
+	claudeFWGThreeModelAcceptanceReceipt,
+	error,
+) {
+	receipt, err := parseClaudeFWGThreeModelAcceptance()
+	if err != nil {
+		return receipt, err
+	}
+	if err := validateClaudeFWGThreeModelAcceptanceCurrentDigests(receipt.Transitions); err != nil {
+		return receipt, err
 	}
 	return receipt, nil
 }
@@ -225,7 +240,8 @@ func validateClaudeFWGThreeModelFinalAcceptanceIdentity(
 	return nil
 }
 
-func validateClaudeFWGThreeModelAcceptanceHistory(
+// validateClaudeFWGThreeModelAcceptanceHistoryStructure 校验前序收据与 transition 条目静态事实和集合闭合，不校验工作树源码当前摘要。
+func validateClaudeFWGThreeModelAcceptanceHistoryStructure(
 	receipt claudeFWGThreeModelAcceptanceReceipt,
 ) error {
 	wantPrior := map[string]string{
@@ -271,14 +287,6 @@ func validateClaudeFWGThreeModelAcceptanceHistory(
 			transition.ToSHA256 != want[1] || strings.TrimSpace(transition.Reason) == "" {
 			return errors.New("Claude 三模型最终验收 transition 非法")
 		}
-		raw, err := os.ReadFile(filepath.Join("../../..", filepath.FromSlash(transition.Path)))
-		currentDigest := claudeFWGCountTokensDigest(raw)
-		if err != nil || currentDigest != transition.ToSHA256 &&
-			!claudeFWHProductionAcceptanceSupersedes(
-				transition.Path, transition.ToSHA256, currentDigest,
-			) {
-			return errors.New("Claude 三模型最终验收 transition 当前摘要不一致")
-		}
 		paths = append(paths, transition.Path)
 		delete(wantTransitions, transition.Path)
 	}
@@ -287,6 +295,32 @@ func validateClaudeFWGThreeModelAcceptanceHistory(
 		return errors.New("Claude 三模型最终验收 transition 集合不闭合")
 	}
 	return nil
+}
+
+// validateClaudeFWGThreeModelAcceptanceCurrentDigests 校验工作树内全部登记文件的当前摘要。
+func validateClaudeFWGThreeModelAcceptanceCurrentDigests(
+	transitions []changeset4SourceTransitionEntry,
+) error {
+	for _, transition := range transitions {
+		raw, err := os.ReadFile(filepath.Join("../../..", filepath.FromSlash(transition.Path)))
+		currentDigest := claudeFWGCountTokensDigest(raw)
+		if err != nil || currentDigest != transition.ToSHA256 &&
+			!claudeFWHProductionAcceptanceSupersedes(
+				transition.Path, transition.ToSHA256, currentDigest,
+			) {
+			return errors.New("Claude 三模型最终验收 transition 当前摘要不一致：" + transition.Path)
+		}
+	}
+	return nil
+}
+
+func validateClaudeFWGThreeModelAcceptanceHistory(
+	receipt claudeFWGThreeModelAcceptanceReceipt,
+) error {
+	if err := validateClaudeFWGThreeModelAcceptanceHistoryStructure(receipt); err != nil {
+		return err
+	}
+	return validateClaudeFWGThreeModelAcceptanceCurrentDigests(receipt.Transitions)
 }
 
 func validateClaudeFWGThreeModelAcceptanceCoverage(
@@ -426,22 +460,30 @@ func claudeFWGThreeModelAcceptanceSupersedes(
 }
 
 func TestClaudeFWGThreeModelAcceptanceIsFrozen(t *testing.T) {
-	receipt, err := loadClaudeFWGThreeModelAcceptance()
+	receipt, err := parseClaudeFWGThreeModelAcceptance()
 	if err != nil {
 		t.Fatal(err)
 	}
-	profile, err := loadClaudeFWGProfile()
-	if err != nil {
-		t.Fatal(err)
-	}
-	wire, err := loadClaudeFWGWire()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(profile.document.Rules) != receipt.Coverage.RequiredRules ||
-		wire.Identity.ProfileDigest != receipt.Target.ProfileSHA256 ||
-		wire.Identity.ModelCapabilityCatalogDigest !=
-			receipt.Target.ModelCapabilityCatalogSHA256 {
-		t.Fatal("Claude 三模型最终验收未绑定当前内容寻址制品")
-	}
+	// 拆分内容寻址制品绑定断言与工作树源码摘要校验，避免普通文件漂移遮蔽制品绑定行为检查。
+	t.Run("ArtifactBinding", func(t *testing.T) {
+		profile, err := loadClaudeFWGProfile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		wire, err := loadClaudeFWGWire()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(profile.document.Rules) != receipt.Coverage.RequiredRules ||
+			wire.Identity.ProfileDigest != receipt.Target.ProfileSHA256 ||
+			wire.Identity.ModelCapabilityCatalogDigest !=
+				receipt.Target.ModelCapabilityCatalogSHA256 {
+			t.Fatal("Claude 三模型最终验收未绑定当前内容寻址制品")
+		}
+	})
+	t.Run("CurrentDigests", func(t *testing.T) {
+		if err := validateClaudeFWGThreeModelAcceptanceCurrentDigests(receipt.Transitions); err != nil {
+			t.Fatal(err)
+		}
+	})
 }

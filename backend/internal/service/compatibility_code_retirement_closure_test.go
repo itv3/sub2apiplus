@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -85,8 +86,12 @@ type compatibilityCodeRetirementClosure struct {
 	Verification             []string                                  `json:"verification"`
 }
 
-func TestCompatibilityCodeRetirementClosureIsComplete(t *testing.T) {
-	repoRoot := filepath.Clean("../../..")
+// readCompatibilityCodeRetirementClosure 仅校验不可变闭集收据文件自身摘要与结构事实，不核对工作树源码摘要。
+func readCompatibilityCodeRetirementClosure(
+	t *testing.T,
+	repoRoot string,
+) compatibilityCodeRetirementClosure {
+	t.Helper()
 	receiptPath := filepath.Join(
 		repoRoot,
 		"docs/egress/maintenance/compatibility-code-retirement-closure.json",
@@ -118,11 +123,6 @@ func TestCompatibilityCodeRetirementClosureIsComplete(t *testing.T) {
 		closure.ClosureResult != "complete" || len(closure.Verification) != 7 {
 		t.Fatalf("兼容代码退休闭集事实不完整：%+v", closure)
 	}
-	multiPersonaTransitions := []map[string]compatibilityClosureSourceTransition{
-		loadMultiPersonaControlTestTransition(t, repoRoot),
-		loadMultiPersonaControlTestTransitionV2(t, repoRoot),
-	}
-
 	for _, retired := range closure.RetiredCandidates {
 		if retired.ID == "" || len(retired.RetiredSymbols) == 0 || retired.Replacement == "" ||
 			retired.ProductionConsumersBefore < 0 || retired.TestConsumersBefore < 0 ||
@@ -130,43 +130,54 @@ func TestCompatibilityCodeRetirementClosureIsComplete(t *testing.T) {
 			t.Fatalf("退休候选闭集非法：%+v", retired)
 		}
 	}
-
-	for _, artifact := range closure.PriorRetirementReceipts {
-		assertCompatibilityClosureFileDigest(
-			t, repoRoot, artifact.Path, artifact.SHA256, multiPersonaTransitions...,
-		)
-	}
 	for _, transition := range closure.SourceTransitions {
 		if transition.Path == "" || transition.FromSHA256 == "" || transition.ToSHA256 == "" {
 			t.Fatalf("兼容代码源码 transition 不完整：%+v", transition)
 		}
-		assertCompatibilityClosureFileDigest(
-			t, repoRoot, transition.Path, transition.ToSHA256, multiPersonaTransitions...,
-		)
 	}
-
-	for _, forbidden := range closure.ForbiddenOccurrences {
-		source := readCompatibilityClosureSource(t, repoRoot, forbidden.Path)
-		if bytes.Contains(source, []byte(forbidden.Pattern)) {
-			t.Fatalf("已退休兼容代码重新出现：path=%s pattern=%q", forbidden.Path, forbidden.Pattern)
-		}
-	}
-
 	for _, retained := range closure.RetainedCandidates {
 		if retained.ID == "" || retained.Reason == "" || len(retained.RequiredOccurrences) == 0 {
 			t.Fatalf("必须保留候选缺少机器事实：%+v", retained)
 		}
+	}
+	return closure
+}
+
+// checkCompatibilityCodeRetirementClosureBehavior 校验禁现片段、保留候选消费者闭集、发现标记闭集与 OAuth refresh 失败关闭链。
+func checkCompatibilityCodeRetirementClosureBehavior(
+	repoRoot string,
+	closure compatibilityCodeRetirementClosure,
+) error {
+	for _, forbidden := range closure.ForbiddenOccurrences {
+		source, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(forbidden.Path)))
+		if err != nil {
+			return err
+		}
+		if bytes.Contains(source, []byte(forbidden.Pattern)) {
+			return fmt.Errorf("已退休兼容代码重新出现：path=%s pattern=%q", forbidden.Path, forbidden.Pattern)
+		}
+	}
+
+	for _, retained := range closure.RetainedCandidates {
 		for _, occurrence := range retained.RequiredOccurrences {
-			source := readCompatibilityClosureSource(t, repoRoot, occurrence.Path)
+			source, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(occurrence.Path)))
+			if err != nil {
+				return err
+			}
 			if got := bytes.Count(source, []byte(occurrence.Pattern)); got != occurrence.Count {
-				t.Fatalf("必须保留候选消费者闭集漂移：id=%s path=%s pattern=%q got=%d want=%d", retained.ID, occurrence.Path, occurrence.Pattern, got, occurrence.Count)
+				return fmt.Errorf("必须保留候选消费者闭集漂移：id=%s path=%s pattern=%q got=%d want=%d", retained.ID, occurrence.Path, occurrence.Pattern, got, occurrence.Count)
 			}
 		}
 	}
 
-	assertCompatibilityDiscoveryMarkerClosure(t, repoRoot, closure)
+	if err := checkCompatibilityDiscoveryMarkerClosure(repoRoot, closure); err != nil {
+		return err
+	}
 
-	oauthService := readCompatibilityClosureSource(t, repoRoot, "backend/internal/service/openai_oauth_service.go")
+	oauthService, err := os.ReadFile(filepath.Join(repoRoot, "backend/internal/service/openai_oauth_service.go"))
+	if err != nil {
+		return err
+	}
 	for _, required := range [][]byte{
 		[]byte("OPENAI_OAUTH_REFRESH_DECODER_MISSING"),
 		[]byte("OPENAI_OAUTH_RELEASE_RUNTIME_MISSING"),
@@ -174,36 +185,121 @@ func TestCompatibilityCodeRetirementClosureIsComplete(t *testing.T) {
 		[]byte("s.executeOAuthRefresh("),
 	} {
 		if !bytes.Contains(oauthService, required) {
-			t.Fatalf("OAuth refresh 当前失败关闭链缺失：%s", required)
+			return fmt.Errorf("OAuth refresh 当前失败关闭链缺失：%s", required)
 		}
 	}
-	oauthTests := readCompatibilityClosureSource(t, repoRoot, "backend/internal/service/openai_oauth_service_refresh_test.go")
+	oauthTests, err := os.ReadFile(filepath.Join(repoRoot, "backend/internal/service/openai_oauth_service_refresh_test.go"))
+	if err != nil {
+		return err
+	}
 	for _, required := range [][]byte{
 		[]byte("TestOpenAIOAuthService_RefreshMissingDecoderFailsClosed"),
 		[]byte("TestOpenAIOAuthService_RefreshMissingRuntimeFailsClosed"),
 		[]byte("newOfficialEgressTransitionRuntimeWithExecutor("),
 	} {
 		if !bytes.Contains(oauthTests, required) {
-			t.Fatalf("OAuth refresh 退休正反测试缺失：%s", required)
+			return fmt.Errorf("OAuth refresh 退休正反测试缺失：%s", required)
 		}
+	}
+	return nil
+}
+
+func TestCompatibilityCodeRetirementClosureIsComplete(t *testing.T) {
+	repoRoot := filepath.Clean("../../..")
+	closure := readCompatibilityCodeRetirementClosure(t, repoRoot)
+
+	// 拆分为互不遮蔽的子测试：工作树源码摘要漂移不得阻断禁现符号、发现标记闭集与 OAuth 失败关闭链断言。
+	t.Run("SourceDigests", func(t *testing.T) {
+		multiPersonaTransitions := []map[string]compatibilityClosureSourceTransition{
+			loadMultiPersonaControlTestTransition(t, repoRoot),
+			loadMultiPersonaControlTestTransitionV2(t, repoRoot),
+		}
+		for _, artifact := range closure.PriorRetirementReceipts {
+			assertCompatibilityClosureFileDigest(
+				t, repoRoot, artifact.Path, artifact.SHA256, multiPersonaTransitions...,
+			)
+		}
+		for _, transition := range closure.SourceTransitions {
+			assertCompatibilityClosureFileDigest(
+				t, repoRoot, transition.Path, transition.ToSHA256, multiPersonaTransitions...,
+			)
+		}
+	})
+	t.Run("BehaviorClosure", func(t *testing.T) {
+		if err := checkCompatibilityCodeRetirementClosureBehavior(repoRoot, closure); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestCompatibilityCodeRetirementClosureDriftDoesNotMaskBehaviorFailure(t *testing.T) {
+	repoRoot := filepath.Clean("../../..")
+	closure := readCompatibilityCodeRetirementClosure(t, repoRoot)
+
+	// 构造临时仓库根目录：复制首个禁现目标文件并同时注入源码摘要漂移与禁现符号，验证两类失败各自独立报出。
+	fakeRoot := t.TempDir()
+	forbidden := closure.ForbiddenOccurrences[0]
+	target := filepath.Join(fakeRoot, filepath.FromSlash(forbidden.Path))
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(forbidden.Path)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mutated := append(append([]byte(nil), raw...), []byte("\n// drift-and-regression "+forbidden.Pattern+"\n")...)
+	if err := os.WriteFile(target, mutated, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var matchedTransition compatibilityClosureSourceTransition
+	for _, transition := range closure.SourceTransitions {
+		if transition.Path == forbidden.Path {
+			matchedTransition = transition
+			break
+		}
+	}
+	if matchedTransition.Path == "" {
+		matchedTransition = closure.SourceTransitions[0]
+		driftTarget := filepath.Join(fakeRoot, filepath.FromSlash(matchedTransition.Path))
+		if err := os.MkdirAll(filepath.Dir(driftTarget), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(driftTarget, []byte("// drifted\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 不依赖工作树中其它历史测试文件的当前摘要，直接验证被注入漂移的临时路径触发摘要校验失败且行为闭集独立报出回归。
+	targetPath := matchedTransition.Path
+	wantDigestPrefix := "兼容代码闭集文件摘要漂移" + "：path=" + targetPath
+	digestErr := checkCompatibilityClosureFileDigest(fakeRoot, targetPath, matchedTransition.ToSHA256)
+	if digestErr == nil || !strings.Contains(digestErr.Error(), wantDigestPrefix) ||
+		strings.Contains(digestErr.Error(), "已退休兼容代码重新出现") {
+		t.Fatalf("期望独立命中目标文件的闭集摘要校验失败（target=%q errNil=%v）", targetPath, digestErr == nil)
+	}
+	behaviorErr := checkCompatibilityCodeRetirementClosureBehavior(fakeRoot, closure)
+	if behaviorErr == nil || !strings.Contains(behaviorErr.Error(), "已退休兼容代码重新出现：path=") {
+		t.Fatalf("期望在摘要漂移同时独立命中禁现兼容代码回归（errNil=%v）", behaviorErr == nil)
 	}
 }
 
-func assertCompatibilityClosureFileDigest(
-	t *testing.T,
+func checkCompatibilityClosureFileDigest(
 	repoRoot string,
 	path string,
 	want string,
 	multiPersonaTransitions ...map[string]compatibilityClosureSourceTransition,
-) {
-	t.Helper()
-	source := readCompatibilityClosureSource(t, repoRoot, path)
+) error {
+	source, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(path)))
+	if err != nil {
+		return err
+	}
 	got := compatibilityClosureDigest(source)
 	expected := want
 	for _, transitions := range multiPersonaTransitions {
 		if transition, ok := transitions[path]; ok {
 			if transition.FromSHA256 != expected || strings.TrimSpace(transition.Reason) == "" {
-				t.Fatalf("多 Persona 测试 transition 未连续承接摘要：path=%s got=%s want=%s",
+				return fmt.Errorf("多 Persona 测试 transition 未连续承接摘要：path=%s got=%s want=%s",
 					path, transition.FromSHA256, expected)
 			}
 			expected = transition.ToSHA256
@@ -219,7 +315,21 @@ func assertCompatibilityClosureFileDigest(
 		!upstreamV0177SourceTransitionSupersedes(path, want, got) &&
 		!upstreamV0180EgressPrerequisiteTransitionSupersedesService(path, expected, got) &&
 		!upstreamV0180EgressPrerequisiteTransitionSupersedesService(path, want, got) {
-		t.Fatalf("兼容代码闭集文件摘要漂移：path=%s got=%s want=%s", path, got, expected)
+		return fmt.Errorf("兼容代码闭集文件摘要漂移：path=%s got=%s want=%s", path, got, expected)
+	}
+	return nil
+}
+
+func assertCompatibilityClosureFileDigest(
+	t *testing.T,
+	repoRoot string,
+	path string,
+	want string,
+	multiPersonaTransitions ...map[string]compatibilityClosureSourceTransition,
+) {
+	t.Helper()
+	if err := checkCompatibilityClosureFileDigest(repoRoot, path, want, multiPersonaTransitions...); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -401,12 +511,10 @@ func readCompatibilityClosureSource(t *testing.T, repoRoot, path string) []byte 
 	return source
 }
 
-func assertCompatibilityDiscoveryMarkerClosure(
-	t *testing.T,
+func checkCompatibilityDiscoveryMarkerClosure(
 	repoRoot string,
 	closure compatibilityCodeRetirementClosure,
-) {
-	t.Helper()
+) error {
 	want := make(map[string]int, len(closure.AllowedMarkerOccurrences))
 	for _, occurrence := range closure.AllowedMarkerOccurrences {
 		key := occurrence.Path + "\x00" + occurrence.Marker
@@ -447,13 +555,14 @@ func assertCompatibilityDiscoveryMarkerClosure(
 			}
 			return scanner.Err()
 		}); err != nil {
-			t.Fatal(err)
+			return err
 		}
 	}
 
 	if !compatibilityClosureStringCountsEqual(got, want) {
-		t.Fatalf("出现未分类兼容标记或批准标记消失：got=%v want=%v", sortedCompatibilityClosureCounts(got), sortedCompatibilityClosureCounts(want))
+		return fmt.Errorf("出现未分类兼容标记或批准标记消失：got=%v want=%v", sortedCompatibilityClosureCounts(got), sortedCompatibilityClosureCounts(want))
 	}
+	return nil
 }
 
 func compatibilityClosureStringCountsEqual(left, right map[string]int) bool {

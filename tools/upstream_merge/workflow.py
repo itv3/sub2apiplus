@@ -30,6 +30,7 @@ from .canonical import (
     file_binding,
     load_json,
     open_once,
+    pretty_bytes,
     resolve_within,
     safe_relative_path,
     sha256_bytes,
@@ -104,6 +105,8 @@ from .gitops import (
     validate_protected_objects,
     validate_tool_bundle,
 )
+from .trial_retirements import verify_trial_retirements
+
 MERGE_START_SCHEMA = "official-egress-upstream-merge-start/v1"
 MERGE_CANDIDATE_SCHEMA = "official-egress-upstream-merge-candidate-tree/v1"
 CONFLICT_INPUT_SCHEMA = "official-egress-upstream-conflict-resolution-input/v1"
@@ -935,14 +938,44 @@ def _preflight_go_mod_tidy(scan_tree: Path, env: dict[str, str]) -> dict[str, An
     return result
 
 
-def _preflight_scanner_check(scan_tree: Path, env: dict[str, str]) -> dict[str, Any]:
+def _preflight_scanner_check(
+    scan_tree: Path,
+    env: dict[str, str],
+    *,
+    fixed_makefile: bool = False,
+    capture_dir: Path | None = None,
+    capture_prefix: str = "scanner",
+) -> dict[str, Any]:
+    makefile = ("-f", "Makefile") if fixed_makefile else ()
     completed = run_process(
-        ("make", "--no-print-directory", "egress-scanner-check"),
+        ("make", "--no-print-directory", *makefile, "egress-scanner-check"),
         cwd=scan_tree,
         check=False,
         env=env,
     )
-    return parse_scanner_check_output(completed.stdout, completed.stderr, completed.returncode)
+    parsed = parse_scanner_check_output(completed.stdout, completed.stderr, completed.returncode)
+    if capture_dir is not None:
+        capture_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        stdout_path = capture_dir / f"{capture_prefix}.stdout.txt"
+        stderr_path = capture_dir / f"{capture_prefix}.stderr.txt"
+        stdout_bytes = completed.stdout.encode("utf-8", errors="replace")
+        stderr_bytes = completed.stderr.encode("utf-8", errors="replace")
+        stdout_path.write_bytes(stdout_bytes)
+        stderr_path.write_bytes(stderr_bytes)
+        parsed["raw_artifacts"] = {
+            "exit_code": completed.returncode,
+            "stdout": {
+                "path": str(stdout_path),
+                "sha256": sha256_bytes(stdout_bytes),
+                "bytes": len(stdout_bytes),
+            },
+            "stderr": {
+                "path": str(stderr_path),
+                "sha256": sha256_bytes(stderr_bytes),
+                "bytes": len(stderr_bytes),
+            },
+        }
+    return parsed
 
 
 def _preflight_trial_sink_scan(
@@ -953,6 +986,8 @@ def _preflight_trial_sink_scan(
     protected_paths: list[str],
     temporary_root: Path,
     env: dict[str, str],
+    *,
+    capture_dir: Path | None = None,
 ) -> tuple[dict[str, str], dict[str, Any]]:
     """仅检查本次双父提交的原始字节，不整理依赖文件，也不临时补分类。"""
 
@@ -975,10 +1010,23 @@ def _preflight_trial_sink_scan(
         run_git(root, "worktree", "add", "--detach", str(scan_tree), commit)
         assert_clean(scan_tree, "预检定型树")
         validate_tool_bundle(scan_tree, tool_bundle(fork_tree))
-        parsed = _preflight_scanner_check(scan_tree, env)
+        # 明确使用闭集内的 Makefile，避免环境加载其它目标、覆盖固定收据清单或要求只打印命令。
+        scan_env = {key: value for key, value in env.items() if key not in {
+            "MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "MAKEFILES",
+        }}
+        parsed = _preflight_scanner_check(
+            scan_tree,
+            scan_env,
+            fixed_makefile=True,
+            capture_dir=capture_dir,
+            capture_prefix="trial-scan",
+        )
         assert_clean(scan_tree, "复扫后的预检定型树")
         if rev_parse(scan_tree, "HEAD^{commit}") != commit:
             raise UpstreamMergeError("复扫后的定型提交已变化")
+        if parsed["outcome"] == "passed":
+            parsed.update(source_commit=commit, source_tree=tree,
+                          fork_commit=fork_head, fork_tree=commit_tree(root, fork_head))
         return {"commit": commit, "tree": tree}, parsed
     finally:
         run_git(root, "worktree", "remove", "--force", str(scan_tree), check=False)
@@ -991,6 +1039,8 @@ def _preflight_upstream_sink_scan(
     upstream_commit: str,
     temporary_root: Path,
     env: dict[str, str],
+    *,
+    capture_dir: Path | None = None,
 ) -> dict[str, Any]:
     """UM-13：不依赖试合并结果，列出尚未在主干预先登记的上游新增发送点。
 
@@ -1034,14 +1084,18 @@ def _preflight_upstream_sink_scan(
         # 结果带回报告（上游新增依赖不在本机模块缓存时会失败，由 scanner_coverage 给出提示）。
         go_mod_tidy = _preflight_go_mod_tidy(scan_tree, env)
 
-        parsed = _preflight_scanner_check(scan_tree, env)
+        parsed = _preflight_scanner_check(
+            scan_tree, env, capture_dir=capture_dir, capture_prefix="upstream-scan-round1"
+        )
         unclassified = parsed["unclassified"]
         if parsed["outcome"] == "scan_failed" and unclassified and (scan_tree / SCANNER_SOURCE_RELATIVE).is_dir():
             # 第一轮因缺分类规则在基线比较前失败：临时补分类后第二轮一次列全"[新增]"，
             # 缺分类规则的名单保留第一轮的结果。
             _write_scan_only_rules(scan_tree, [item["scan_candidate_id"] for item in unclassified])
             first_scan = parsed
-            parsed = _preflight_scanner_check(scan_tree, env)
+            parsed = _preflight_scanner_check(
+                scan_tree, env, capture_dir=capture_dir, capture_prefix="upstream-scan-round2"
+            )
             parsed["unclassified"] = unclassified
             parsed["before_temporary_classification"] = first_scan
             parsed["temporarily_classified"] = [item["scan_candidate_id"] for item in unclassified]
@@ -1298,8 +1352,11 @@ def _verify_trial_sink_snapshots(
     trial: dict[str, str],
     fork_snapshot: dict[str, Any] | None,
     trial_snapshot: dict[str, Any] | None,
+    *,
+    trial_check: dict[str, Any] | None = None,
+    enforce_expected_delta: bool = True,
 ) -> str | None:
-    """比较两棵固定树，防止已登记的发送点整组缺失却被当成合并前状态。"""
+    """比较固定树，同 ID 漂移直接拒绝；仅用本次 Go check 的逐项退役证据解释消失。"""
 
     try:
         before = _preflight_snapshot_records(fork_snapshot, fork_head, commit_tree(root, fork_head))
@@ -1308,13 +1365,47 @@ def _verify_trial_sink_snapshots(
         if any(fork_snapshot.get(key) != trial_snapshot.get(key) for key in ("scan_pattern", "build_contexts")):
             raise UpstreamMergeError("两棵树的扫描范围或构建矩阵不一致")
         removed = sorted(before.keys() - after.keys())
-        changed = sorted(identity for identity in before.keys() & after.keys() if before[identity] != after[identity])
-        if removed or changed:
+        changed = sorted(identity for identity in before.keys() & after.keys()
+                         if canonical_bytes(before[identity]) != canonical_bytes(after[identity]))
+        if changed or (removed and trial_check is None):
             return ("定型树改变了 fork 当前发送面，须处置后再预检：消失=" + "、".join(removed)
                     + "；变更=" + "、".join(changed))
+        if trial_check is not None:
+            verify_trial_retirements(
+                root,
+                fork_snapshot,
+                trial_snapshot,
+                before,
+                after,
+                trial_check,
+                enforce_expected_delta=enforce_expected_delta,
+            )
     except (OSError, UpstreamMergeError) as error:
         return "定型树发送面快照核对失败：" + str(error)
     return None
+
+
+def _preflight_go_version(env: dict[str, str], cwd: Path | None = None) -> str | None:
+    """只读查询目标工作树离线环境中的 Go 版本（go env GOVERSION），与 toolchain.py 输出格式保持一致。"""
+
+    try:
+        completed = run_process(("go", "env", "GOVERSION"), cwd=cwd or Path.cwd(), check=False, env=env)
+    except OSError:
+        return None
+    if completed.returncode != 0:
+        return None
+    version = completed.stdout.strip()
+    return version or None
+
+
+def _save_preflight_evidence_file(evidence_dir: Path, name: str, source: Path) -> dict[str, Any]:
+    """在清除临时目录前，将原始快照/输出复制到预检输出同目录的私有子目录并计算摘要。"""
+
+    evidence_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+    dest = evidence_dir / name
+    raw = source.read_bytes()
+    dest.write_bytes(raw)
+    return {"path": str(dest), "sha256": sha256_bytes(raw), "bytes": len(raw)}
 
 
 def run_preflight(
@@ -1395,6 +1486,10 @@ def run_preflight(
     scanner_deferred_reason: str | None = None
 
     temporary_root = Path(tempfile.mkdtemp(prefix="sub2api-upstream-preflight-"))
+    evidence_dir: Path | None = (
+        output_path.parent / f"{output_path.stem}.raw-evidence" if output_path is not None else None
+    )
+    raw_evidence: dict[str, Any] | None = {"directory": str(evidence_dir)} if evidence_dir is not None else None
     worktree = temporary_root / "worktree"
     scanner_snapshot: dict[str, Any] | None = None
     conflict_paths: list[str] = []
@@ -1406,17 +1501,41 @@ def run_preflight(
     secret_scan: dict[str, Any] = {}
     try:
         try:
+            upstream_scan_kwargs = {"capture_dir": evidence_dir} if evidence_dir is not None else {}
             upstream_scan = _preflight_upstream_sink_scan(
-                root, fork_head, upstream["commit"], temporary_root, offline_env
+                root,
+                fork_head,
+                upstream["commit"],
+                temporary_root,
+                offline_env,
+                **upstream_scan_kwargs,
             )
+            if raw_evidence is not None and isinstance(upstream_scan, dict):
+                scans_info: dict[str, Any] = {}
+                if "raw_artifacts" in upstream_scan:
+                    scans_info["upstream_scan_final"] = upstream_scan["raw_artifacts"]
+                btc = upstream_scan.get("before_temporary_classification")
+                if isinstance(btc, dict) and "raw_artifacts" in btc:
+                    scans_info["upstream_scan_round1"] = btc["raw_artifacts"]
+                if scans_info:
+                    raw_evidence["upstream_scans"] = scans_info
         except (OSError, UpstreamMergeError) as error:
             checks.append({"id": "upstream-sink-scan", "status": "failed", "error": str(error)})
         if trial_commit is not None:
             try:
+                trial_scan_kwargs = {"capture_dir": evidence_dir} if evidence_dir is not None else {}
                 trial_binding, trial_scan = _preflight_trial_sink_scan(
-                    root, fork_head, upstream["commit"], trial_commit,
-                    request["protected_repository_paths"], temporary_root, offline_env,
+                    root,
+                    fork_head,
+                    upstream["commit"],
+                    trial_commit,
+                    request["protected_repository_paths"],
+                    temporary_root,
+                    offline_env,
+                    **trial_scan_kwargs,
                 )
+                if raw_evidence is not None and isinstance(trial_scan, dict) and "raw_artifacts" in trial_scan:
+                    raw_evidence["trial_scan"] = trial_scan["raw_artifacts"]
             except (OSError, UpstreamMergeError) as error:
                 trial_error = str(error)
         # 第七项：主干密钥扫描。内部已把任何异常转成 failed 项，这里不会抛出。
@@ -1463,6 +1582,10 @@ def run_preflight(
             fork_output = temporary_root / "fork-source-to-sink.json"
             try:
                 run_egress_snapshot(root, fork_output, env=offline_env)
+                if evidence_dir is not None and raw_evidence is not None and fork_output.is_file():
+                    raw_evidence["fork_snapshot"] = _save_preflight_evidence_file(
+                        evidence_dir, "fork-source-to-sink.json", fork_output
+                    )
                 fork_snapshot = expect_object(
                     load_json(fork_output, "preflight fork snapshot"),
                     "preflight fork snapshot",
@@ -1491,6 +1614,10 @@ def run_preflight(
             scanner_output = temporary_root / "source-to-sink.json"
             try:
                 run_egress_snapshot(resolved_worktree, scanner_output, env=offline_env)
+                if evidence_dir is not None and raw_evidence is not None and scanner_output.is_file():
+                    raw_evidence["candidate_snapshot"] = _save_preflight_evidence_file(
+                        evidence_dir, "candidate-source-to-sink.json", scanner_output
+                    )
                 scanner_snapshot = expect_object(
                     load_json(scanner_output, "preflight source-to-sink snapshot"),
                     "preflight source-to-sink snapshot",
@@ -1501,7 +1628,9 @@ def run_preflight(
                 if any(fork_snapshot[key] != scanner_snapshot[key] for key in ("scan_pattern", "build_contexts")):
                     raise UpstreamMergeError("两棵树的扫描范围或构建矩阵不一致")
                 if trial_binding is not None and trial_scan is not None and trial_scan["outcome"] == "passed":
-                    trial_error = _verify_trial_sink_snapshots(root, fork_head, trial_binding, fork_snapshot, scanner_snapshot)
+                    trial_error = _verify_trial_sink_snapshots(
+                        root, fork_head, trial_binding, fork_snapshot, scanner_snapshot, trial_check=trial_scan,
+                    )
                     if trial_error is not None:
                         raise UpstreamMergeError(trial_error)
                 checks.append(
@@ -1519,6 +1648,7 @@ def run_preflight(
                 checks.append({"id": "egressscan", "status": "failed", "error": str(error)})
                 blockers.append("egressscan 预检失败：" + str(error))
 
+            is_resolved_trial = resolved_worktree != worktree and trial_binding is not None
             command_specs = [
                 ("go-build", ["go", "build", "./..."], resolved_worktree / "backend"),
                 ("go-vet", ["go", "vet", "./..."], resolved_worktree / "backend"),
@@ -1541,6 +1671,46 @@ def run_preflight(
                     )
                     blockers.append(f"{check_id} 预检无法执行：缺少 backend/go.mod")
                     continue
+                if check_id == "official-egress-tests" and is_resolved_trial:
+                    # B2：仅对双父有效、保护对象核验通过的 resolved-trial，将重复的整包 official-egress-tests
+                    # 委托给同 C/T 快线 egress-spec:egress-spec-go-test（不伪记 passed，也不阻断预检；
+                    # U-0 前由 verify-preflight-delegation 强制核验等价性与完整实跑证据）。
+                    checks.append(
+                        {
+                            "id": check_id,
+                            "argv": argv,
+                            "cwd": str(cwd),
+                            "status": "delegated",
+                            "delegated_to": "egress-spec:egress-spec-go-test",
+                            "commit": trial_binding["commit"],
+                            "tree": trial_binding["tree"],
+                            "constraints": {
+                                "packages": [
+                                    "./internal/officialegress/...",
+                                    "./cmd/egressruntimedump/",
+                                    "./cmd/egresscatalogstage/",
+                                    "./cmd/egressprofiledump/",
+                                    "./cmd/egressreleasegraphdump/",
+                                    "./cmd/egressbindingdump/",
+                                    "./cmd/egressconflictinventory/",
+                                    "./cmd/egressseal/",
+                                    "./cmd/egressscan/",
+                                ],
+                                "tags": "default",
+                                "goflags": offline_env.get("GOFLAGS", ""),
+                                "toolchain": {"go": _preflight_go_version(offline_env, cwd)},
+                                "offline": {
+                                    "GOPROXY": offline_env["GOPROXY"],
+                                    "GOSUMDB": offline_env["GOSUMDB"],
+                                    "GONOPROXY": offline_env["GONOPROXY"],
+                                    "GOVCS": offline_env["GOVCS"],
+                                    "GOTOOLCHAIN": offline_env["GOTOOLCHAIN"],
+                                },
+                            },
+                            "reason": "resolved-trial 预检已通过双父与保护对象核验，将重复整包 official-egress-tests 委托给同 C/T 快线 egress-spec:egress-spec-go-test，U-0 前须用 verify-preflight-delegation 核验等价性",
+                        }
+                    )
+                    continue
                 result = _preflight_check(check_id, argv, cwd, env=offline_env)
                 checks.append(result)
                 if result["status"] != "passed":
@@ -1561,7 +1731,13 @@ def run_preflight(
             "status": "not_run", "reason": "定型模式未在默认拼树上生成候选快照",
         })
         coverage = trial_scanner_coverage(
-            upstream_report, trial_binding, trial_scan, trial_error, candidate_merge=candidate_merge,
+            upstream_report,
+            trial_binding,
+            trial_scan,
+            trial_error,
+            candidate_merge=candidate_merge,
+            fork_snapshot=fork_snapshot,
+            trial_snapshot=scanner_snapshot,
         )
     if coverage["status"] == "blocked":
         blockers.append(
@@ -1633,6 +1809,7 @@ def run_preflight(
                 if scanner_snapshot is not None
                 else None
             ),
+            **({"raw_evidence": raw_evidence} if raw_evidence is not None else {}),
             "blockers": sorted(set(blockers)),
             "non_authoritative": True,
             "result": "ready" if not blockers else "blocked",
@@ -4227,10 +4404,15 @@ CI_EVIDENCE_FIELDS = {
     "covers",
 }
 CI_BRANCH_PREFIX = "upstream-merge/"
+CI_PUSH_RECORD_SCHEMA = "official-egress-upstream-ci-push-record/v1"
+CI_PUSH_RECORD_RELATIVE = "u4/ci-push-record.json"
 # CI test 作业先跑 make test-unit、再跑 make test-integration；integration 真实执行的判据是
-# 该命令之后出现 repository 包的 ok 行（缺 Docker 时 CI=true 让它失败）。日志行可带时间戳前缀。
+# 该命令之后出现 repository 包的带真实耗时的非缓存 ok 行（拒绝 (cached)，缺 Docker 时 CI=true 让它失败）。
+# 日志行可带时间戳前缀。
 CI_INTEGRATION_COMMAND = "go test -tags=integration ./..."
-CI_INTEGRATION_OK_RE = re.compile(r"(?:^|\s)ok\s+github\.com/Wei-Shaw/sub2api/internal/repository\s")
+CI_INTEGRATION_OK_RE = re.compile(
+    r"(?:^|\s)ok\s+github\.com/Wei-Shaw/sub2api/internal/repository\s+(?!\(cached\))\d+(?:\.\d+)?s(?:\s|$)"
+)
 GITHUB_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
@@ -4950,32 +5132,139 @@ def _ci_branch(plan: LoadedPlan) -> str:
     return f"{CI_BRANCH_PREFIX}{plan.plan_id}"
 
 
+def _ci_push_record_path(plan: LoadedPlan) -> Path:
+    return resolve_within(plan.evidence_root, CI_PUSH_RECORD_RELATIVE, "CI push 记录")
+
+
 def push_candidate_for_ci(plan: LoadedPlan, *, remote: str = "origin") -> dict[str, Any]:
     """U-4：把封存的候选提交推到 upstream-merge/<plan_id>，让 CI 在同一提交上执行。
 
-    只推这个临时分支，不推送受维护分支；CI 结论由 gates-import-ci 按提交 SHA 绑定。
+    只推这个临时分支，不推送受维护分支；每次推送持久化 remote、branch、pushed_sha、plan_id 与时间
+    到 Plan 私有记录，供 U-6 收尾 ``ci-cleanup`` 校验归属与 SHA 无漂移。
     """
 
     expect_safe_id(remote, "remote")
     source = _load_source_candidate(plan)
     branch = _ci_branch(plan)
-    run_git(plan.repository_root, "push", remote, f"{source['source_commit']}:refs/heads/{branch}")
-    return {"result": "pushed", "remote": remote, "branch": branch, "commit": source["source_commit"]}
+    pushed_sha = source["source_commit"]
+    run_git(plan.repository_root, "push", remote, f"{pushed_sha}:refs/heads/{branch}")
+    pushed_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    record = {
+        "schema_version": CI_PUSH_RECORD_SCHEMA,
+        "plan_id": plan.plan_id,
+        "plan_identity_sha256": plan.identity,
+        "remote": remote,
+        "branch": branch,
+        "pushed_sha": pushed_sha,
+        "pushed_at_utc": pushed_at,
+    }
+    record_path = _ci_push_record_path(plan)
+    record_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    record_path.write_bytes(pretty_bytes(record))
+    return {
+        "result": "pushed",
+        "remote": remote,
+        "branch": branch,
+        "commit": pushed_sha,
+        "pushed_sha": pushed_sha,
+        "pushed_at_utc": pushed_at,
+        "record": str(record_path),
+    }
 
 
-def delete_ci_branch(plan: LoadedPlan, *, remote: str = "origin") -> dict[str, Any]:
-    """U-6 之后删除临时 CI 分支；分支已不存在时如实返回 absent。"""
+def _validate_ci_cleanup_preconditions(
+    plan: LoadedPlan,
+    *,
+    remote: str,
+    branch: str,
+    replay_report: Path | None,
+) -> dict[str, Any]:
+    """强制核验 ``ci-cleanup`` 的全部前置条件：本轮创建记录、finalize 收据、replay 证据。"""
+
+    record_path = _ci_push_record_path(plan)
+    if record_path.is_symlink() or not record_path.is_file():
+        raise UpstreamMergeError(f"缺少本轮 ci-push 持久化创建记录，拒绝删除远端分支：{record_path}")
+    push_record = expect_object(load_json(record_path, "CI push 记录"), "CI push 记录")
+    if (
+        push_record.get("schema_version") != CI_PUSH_RECORD_SCHEMA
+        or push_record.get("plan_id") != plan.plan_id
+        or push_record.get("plan_identity_sha256") != plan.identity
+        or push_record.get("remote") != remote
+        or push_record.get("branch") != branch
+    ):
+        raise UpstreamMergeError("ci-push 持久化记录与当前 Plan、远端或临时分支名不一致，拒绝删除")
+    pushed_sha = expect_git_object(push_record.get("pushed_sha"), "ci-push pushed_sha")
+
+    # 强制核验存在通过的 finalize 正式收据。
+    receipt_path = plan.output_path("upstream_merge_receipt")
+    if receipt_path.is_symlink() or not receipt_path.is_file():
+        raise UpstreamMergeError("缺少 U-6 finalize 正式收据，禁止提前清理临时 CI 分支")
+    receipt = expect_object(load_json(receipt_path, "UpstreamMergeReceipt"), "UpstreamMergeReceipt")
+    if (
+        receipt.get("schema_version") != UPSTREAM_RECEIPT_SCHEMA
+        or receipt.get("plan_id") != plan.plan_id
+        or receipt.get("plan_identity_sha256") != plan.identity
+        or receipt.get("result") != "upstream_source_baseline_updated"
+    ):
+        raise UpstreamMergeError("U-6 finalize 正式收据未通过或与当前 Plan 不一致，拒绝删除临时 CI 分支")
+    final_commit = expect_git_object((receipt.get("repository") or {}).get("final_commit"), "finalize final_commit")
+    final_tree = expect_git_object((receipt.get("repository") or {}).get("final_tree"), "finalize final_tree")
+
+    # 强制核验 replay 证据：优先使用显式传入的 --replay-report，否则检查 evidence 根目录默认 replay-result.json。
+    resolved_replay = replay_report
+    if resolved_replay is None:
+        default_replay = resolve_within(plan.evidence_root, "u6/replay-result.json", "U-6 replay 结果")
+        if default_replay.is_file() and not default_replay.is_symlink():
+            resolved_replay = default_replay
+    if resolved_replay is None or resolved_replay.is_symlink() or not resolved_replay.is_file():
+        raise UpstreamMergeError("缺少 U-6 replay 通过证据（请先运行 replay 并传入 --replay-report），拒绝删除临时 CI 分支")
+    replay_doc = expect_object(load_json(resolved_replay, "replay result"), "replay result")
+    if (
+        replay_doc.get("schema_version") != "official-egress-upstream-merge-replay-result/v1"
+        or replay_doc.get("plan_id") != plan.plan_id
+        or replay_doc.get("result") != "passed"
+        or replay_doc.get("final_commit") != final_commit
+        or replay_doc.get("final_tree") != final_tree
+        or replay_doc.get("receipt_sha256") != sha256_file(receipt_path)
+    ):
+        raise UpstreamMergeError("U-6 replay 证据未通过或与 finalize 正式收据的 final_commit/final_tree/摘要不一致，拒绝删除临时 CI 分支")
+
+    return {"pushed_sha": pushed_sha, "final_commit": final_commit, "final_tree": final_tree, "replay_report": str(resolved_replay)}
+
+
+def delete_ci_branch(
+    plan: LoadedPlan,
+    *,
+    remote: str = "origin",
+    replay_report: Path | None = None,
+) -> dict[str, Any]:
+    """U-6 之后删除临时 CI 分支；必须通过归属、finalize/replay 证据与远端 SHA 零漂移校验。"""
 
     expect_safe_id(remote, "remote")
     branch = _ci_branch(plan)
-    # 先确认分支存在：不同传输方式下删除不存在的分支，git 的退出码并不一致。
+    verified = _validate_ci_cleanup_preconditions(
+        plan, remote=remote, branch=branch, replay_report=replay_report
+    )
+    expected_sha = verified["pushed_sha"]
+    # 先确认分支存在并核对精确 SHA：不同传输方式下删除不存在的分支，git 的退出码并不一致。
     listed = run_git(plan.repository_root, "ls-remote", "--exit-code", remote, f"refs/heads/{branch}", check=False)
     if listed.returncode == 2:
-        return {"result": "absent", "remote": remote, "branch": branch}
+        return {"result": "absent", "remote": remote, "branch": branch, "expected_sha": expected_sha}
     if listed.returncode != 0:
         raise UpstreamMergeError(f"无法查询临时 CI 分支：{listed.stderr.strip()}")
+    lines = [line.strip() for line in listed.stdout.splitlines() if line.strip()]
+    if len(lines) != 1:
+        raise UpstreamMergeError(f"远端临时 CI 分支 ls-remote 返回异常行数（{len(lines)}），拒绝删除")
+    parts = lines[0].split()
+    if len(parts) != 2 or parts[1] != f"refs/heads/{branch}":
+        raise UpstreamMergeError(f"远端临时 CI 分支引用格式异常：{lines[0]!r}，拒绝删除")
+    remote_sha = expect_git_object(parts[0], "远端临时 CI 分支 SHA")
+    if remote_sha != expected_sha:
+        raise UpstreamMergeError(
+            f"远端临时 CI 分支 refs/heads/{branch} SHA 发生漂移（远端={remote_sha} != 本轮最后一次 ci-push={expected_sha}），拒绝删除并保留远端分支"
+        )
     run_git(plan.repository_root, "push", remote, "--delete", f"refs/heads/{branch}")
-    return {"result": "deleted", "remote": remote, "branch": branch}
+    return {"result": "deleted", "remote": remote, "branch": branch, "deleted_sha": remote_sha}
 
 
 def import_ci_evidence(

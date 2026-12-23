@@ -388,5 +388,59 @@ class DefaultJobsTest(unittest.TestCase):
         self.assertEqual(gate_runner.default_jobs(), 1)
 
 
+class EgressSpecExtraPackagesAttributionTest(unittest.TestCase):
+    """B1 回归：gate_runner._attribute 对 ATTRIBUTION_EGRESS_SPEC 强制要求额外 8 个命令包全部独立通过。"""
+
+    def test_missing_extra_command_package_blocks_egress_spec_attribution_as_functional(self) -> None:
+        from tools.upstream_merge.fast_attribution import CLASS_FUNCTIONAL
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log_dir = root / "logs"
+            log_dir.mkdir()
+            frozen_only = (
+                "--- FAIL: TestUpstreamV023SourceTransitionIsFrozen (0.00s)\n"
+                "    upstream_v023_source_transition_test.go:263: 上游 v0.2.3 源码 transition 当前摘要不一致：README_CN.md\n"
+                "FAIL\n"
+                "FAIL\tgithub.com/Wei-Shaw/sub2api/internal/officialegress\t0.5s\n"
+                # 故意缺少 cmd/egressscan 等其余 7 个命令包
+                "ok  \tgithub.com/Wei-Shaw/sub2api/cmd/egressruntimedump\t0.1s\n"
+            )
+            script = (
+                "import json, os, pathlib, sys\n"
+                "base = pathlib.Path(os.environ['UNIT_EXECUTOR_OUT_DIR']) / 'check-egress-spec'\n"
+                "base.mkdir(parents=True)\n"
+                f"log = base / 'go-test.log'; log.write_text({frozen_only!r}, encoding='utf-8')\n"
+                "units = [{'unit_id': 'egress-spec:egress-spec-go-test', 'passed': False, 'exit_code': 2, 'log': str(log)}]\n"
+                "(base / 'summary.json').write_text(json.dumps({'units': units, 'units_not_run': [], 'diagnostic': []}))\n"
+                "sys.exit(2)\n"
+            )
+            lane = Lane(
+                "egress-spec",
+                (
+                    Step(
+                        "check-egress-spec",
+                        (sys.executable, "-c", script),
+                        unit_executor=True,
+                        unit_summary_subdir="check-egress-spec",
+                        attribution=gate_runner.ATTRIBUTION_EGRESS_SPEC,
+                    ),
+                ),
+            )
+            results, _elapsed = run_lanes(
+                [lane],
+                jobs=1,
+                repository_root=root,
+                env=dict(os.environ),
+                log_dir=log_dir,
+                stream=io.BytesIO(),
+            )
+            self.assertEqual(len(results), 1)
+            self.assertEqual(results[0].status, "failed")
+            self.assertEqual(results[0].classification, CLASS_FUNCTIONAL)
+            self.assertIn("额外必需命令包未独立通过", results[0].classification_reason or "")
+            self.assertIn("cmd/egressscan", results[0].classification_reason or "")
+
+
 if __name__ == "__main__":
     unittest.main()
