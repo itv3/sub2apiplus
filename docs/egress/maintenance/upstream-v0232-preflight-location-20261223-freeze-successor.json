@@ -1,0 +1,67 @@
+{
+  "base_commit": "5b38a8a6f311259fbba820b56b8548263b63f79c",
+  "changed_path_count": 2,
+  "current_commit": "3c54adebb789f7f3f0eda77bfcb3e306c908e9b3",
+  "deleted_frozen_paths": [],
+  "extra_worktree_paths": [],
+  "frozen_edge_count": 7553,
+  "frozen_path_count": 2452,
+  "identity_sha256": "42477138c35937b9935e778c8df7398df12853506f6775079258924a52607674",
+  "issued_at_utc": "2026-12-23T07:41:00Z",
+  "mode": "commit",
+  "required_manual_actions": [],
+  "result": "passed_local_evidence_successor",
+  "safety": {
+    "deployment_performed": false,
+    "live_account_used": false,
+    "official_egress_profile_changed": false,
+    "production_config_changed": false,
+    "wire_or_persona_selection_changed": false
+  },
+  "schema_version": "official-egress-upstream-freeze-successor/v1",
+  "scope": "upstream-v0232-preflight-location-20261223-freeze-successor",
+  "transitions": [
+    {
+      "old_path": "",
+      "path": "tools/upstream_merge/workflow.py",
+      "predecessor_sha256s": [
+        "d770c12ae523b0e0e4a870d3f0e6cb429266551b216d2340d96476b767457204"
+      ],
+      "reason": "开工前修正定型快照的定位字段，仅忽略行号，不改变发送点语义检查。 path=tools/upstream_merge/workflow.py",
+      "source_receipts": [
+        "docs/egress/maintenance/upstream-first-batch-start-check-freeze-successor.json",
+        "docs/egress/maintenance/upstream-merge-ci-evidence-um7-20260930-freeze-successor.json",
+        "docs/egress/maintenance/upstream-merge-covered-tags-um2-20260930-freeze-successor.json",
+        "docs/egress/maintenance/upstream-merge-framework-v2-source-transition.json",
+        "docs/egress/maintenance/upstream-merge-framework-v3-source-transition.json",
+        "docs/egress/maintenance/upstream-merge-tools-v0217-defects-20261020-freeze-successor.json",
+        "docs/egress/maintenance/upstream-merge-tools-v0217-offline-guard-20261020-freeze-successor.json",
+        "docs/egress/maintenance/upstream-request-memory-base-tools-20261006-freeze-successor.json",
+        "docs/egress/maintenance/upstream-second-batch-fast-lane-freeze-successor.json",
+        "docs/egress/maintenance/upstream-tool-hints-20260911-freeze-successor.json",
+        "docs/egress/maintenance/upstream-tooling-batch1-freeze-successor.json",
+        "docs/egress/maintenance/upstream-tooling-batch4-freeze-successor.json",
+        "docs/egress/maintenance/upstream-um13-preflight-upstream-sinks-20261001-freeze-successor.json",
+        "docs/egress/maintenance/upstream-um14-preflight-ci-jobs-20261001-freeze-successor.json",
+        "docs/egress/maintenance/upstream-um16-gates-frontend-deps-20261001-freeze-successor.json",
+        "docs/egress/maintenance/upstream-um17-source-transition-issued-at-20261001-freeze-successor.json",
+        "docs/egress/maintenance/upstream-um19-gate-fast-first-20261004-freeze-successor.json",
+        "docs/egress/maintenance/upstream-um21-gate-interpreter-20261004-freeze-successor.json",
+        "docs/egress/maintenance/upstream-um22-first-round-drafts-20261004-freeze-successor.json",
+        "docs/egress/maintenance/upstream-um9-replay-and-revision-tools-20261001-freeze-successor.json",
+        "docs/egress/maintenance/upstream-v0232-preflight-trial-20261223-freeze-successor.json"
+      ],
+      "status": "M",
+      "to_sha256": "d42e9f4d92704a0b6e3dc26d79ff22d61d4621d670b731dad5f038168bc9f85c"
+    }
+  ],
+  "unregistered_path_count": 1,
+  "unregistered_paths": [
+    "tools/upstream_merge/tests/test_trial_preflight.py"
+  ],
+  "verification": [
+    "go test ./internal/officialegress -run 'Frozen|Transition|Successor|Drift|Retirement' -count=1",
+    "go test ./internal/service -run 'Frozen|Transition|Successor|Drift' -count=1",
+    "make check-egress-spec-ci"
+  ]
+}
