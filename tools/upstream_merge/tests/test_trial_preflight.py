@@ -129,12 +129,19 @@ class TrialPreflightTest(CoveredTagsFixture):
         trial_tree = git(self.root, "rev-parse", f"{trial_commit}^{{tree}}")
         fork_tree = git(self.root, "rev-parse", "HEAD^{tree}")
         common = {"build_contexts": ["linux/amd64"], "scan_pattern": "./..."}
-        stay = {"scan_candidate_id": "retained", "line": 7}
+        stay = {"scan_candidate_id": "retained", "line_hint": 7, "enforcement_state": "legacy_observe"}
+        removed = {"scan_candidate_id": "previously-present", "line_hint": 2}
         before = {**common, "source_commit": self.fork, "source_tree": fork_tree,
-                  "sink_count": 2, "sinks": [stay, {"scan_candidate_id": "previously-present"}]}
+                  "sink_count": 2, "sinks": [stay, removed]}
+        shifted = {**stay, "line_hint": 8}
         after = {**common, "source_commit": trial_commit, "source_tree": trial_tree,
-                 "sink_count": 1, "sinks": [{**stay, "line": 8}]}
+                 "sink_count": 1, "sinks": [shifted]}
         binding = {"commit": trial_commit, "tree": trial_tree}
+        no_removal = {**after, "sink_count": 2, "sinks": [shifted, removed]}
+        self.assertIsNone(workflow._verify_trial_sink_snapshots(self.root, self.fork, binding, before, no_removal))
+        changed = {**no_removal, "sinks": [{**shifted, "enforcement_state": "not_applicable"}, removed]}
+        error = workflow._verify_trial_sink_snapshots(self.root, self.fork, binding, before, changed)
+        self.assertIn("变更=retained", error or "")
         error = workflow._verify_trial_sink_snapshots(self.root, self.fork, binding, before, after)
         self.assertIn("消失=previously-present", error or "")
         self.assertNotIn("变更=retained", error or "")

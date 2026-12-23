@@ -1287,7 +1287,8 @@ def _preflight_snapshot_records(
         identity = expect_string(record.get("scan_candidate_id"), "发送点 ID")
         if identity in result:
             raise UpstreamMergeError("发送面快照有重复 ID：" + identity)
-        result[identity] = {key: value for key, value in record.items() if key != "line"}
+        # Go 扫描器的行号只用于定位，不是发送点身份的一部分。
+        result[identity] = {key: value for key, value in record.items() if key != "line_hint"}
     return result
 
 
