@@ -972,11 +972,16 @@ def verify_preflight_delegation(
             raise UpstreamMergeError(f"目标单元 {DELEGATION_TARGET_UNIT} 的 record 文件不得为符号链接：{record_path}")
         if record_path.is_file():
             record_raw = record_path.read_bytes()
+            record_obj = expect_object(load_json(record_path, "单元 record"), "单元 record")
             expected_record_sha = target_unit.get("record_sha256")
             if isinstance(expected_record_sha, str) and expected_record_sha:
-                if sha256_bytes(record_raw) != expect_sha256(expected_record_sha, "单元 record 摘要"):
+                expected_sha = expect_sha256(expected_record_sha, "单元 record 摘要")
+                if isinstance(record_obj.get("record_sha256"), str) and record_obj["record_sha256"]:
+                    from tools.ci.unit_records import seal_ok
+                    if not seal_ok(record_obj, "record_sha256") or record_obj["record_sha256"] != expected_sha:
+                        raise UpstreamMergeError(f"目标单元 {DELEGATION_TARGET_UNIT} 的 record.json 摘要不匹配（疑似被篡改）")
+                elif sha256_bytes(record_raw) != expected_sha:
                     raise UpstreamMergeError(f"目标单元 {DELEGATION_TARGET_UNIT} 的 record.json 摘要不匹配（疑似被篡改）")
-            record_obj = expect_object(load_json(record_path, "单元 record"), "单元 record")
             rec_sidecar = record_obj.get("sidecar")
             if isinstance(rec_sidecar, dict) and isinstance(rec_sidecar.get("path"), str) and rec_sidecar["path"]:
                 sidecar_path = Path(rec_sidecar["path"])
@@ -1073,6 +1078,8 @@ def verify_preflight_delegation(
     if any(arg in ("-run", "-skip", "-tags") or str(arg).startswith(("-run=", "-skip=", "-tags=")) for arg in unit_argv):
         raise UpstreamMergeError(f"目标单元 {DELEGATION_TARGET_UNIT} argv 含过滤或标签参数：{unit_argv}")
 
+    from .fast_attribution import extra_command_package_passed
+
     segments, _ = parse_go_test_output(unit_text)
     if not segments:
         raise UpstreamMergeError(f"目标单元 {DELEGATION_TARGET_UNIT} 输出中未解析到 go test 包结果，证据不完整")
@@ -1083,9 +1090,15 @@ def verify_preflight_delegation(
     }
     if "internal/officialegress" not in seen_rel:
         raise UpstreamMergeError("egress-spec-go-test 输出缺少 internal/officialegress 包实跑记录")
-    # 额外 8 个命令包必须独立通过（verdict == "ok"），不随移交流程豁免。
+    repo_root_for_extra = Path(fast_repo["root"]) if isinstance(fast_repo.get("root"), str) and fast_repo["root"] else None
+    passed_extra = {
+        _relative_package(seg.package)
+        for seg in segments
+        if extra_command_package_passed(seg, repo_root_for_extra)
+    }
+    # 额外 8 个命令包必须独立通过（含无测试文件的受审纯 CLI 包），不随移交流程豁免。
     failed_or_missing_extra = [
-        pkg for pkg in EGRESS_SPEC_EXTRA_COMMAND_PACKAGES if seen_rel.get(pkg) != "ok"
+        pkg for pkg in EGRESS_SPEC_EXTRA_COMMAND_PACKAGES if pkg not in passed_extra
     ]
     if failed_or_missing_extra:
         raise UpstreamMergeError(
@@ -1094,11 +1107,13 @@ def verify_preflight_delegation(
 
     attribution_result: dict[str, Any] | None = None
     if not target_unit.get("passed"):
-        recompute_root = repository_root
-        if recompute_root is None and isinstance(fast_repo.get("root"), str):
+        recompute_root: Path | None = None
+        if isinstance(fast_repo.get("root"), str) and fast_repo["root"]:
             candidate_root = Path(fast_repo["root"])
             if (candidate_root / "docs" / "egress" / "maintenance").is_dir():
                 recompute_root = candidate_root
+        if recompute_root is None:
+            recompute_root = repository_root
         attribution = classify_egress_spec_summary(
             Path(summary_raw),
             repository_root=recompute_root,

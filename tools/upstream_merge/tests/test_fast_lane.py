@@ -1089,6 +1089,109 @@ class VerifyPreflightDelegationTest(unittest.TestCase):
         with self.assertRaisesRegex(UpstreamMergeError, "禁止回退裸日志"):
             fast_lane.verify_preflight_delegation(preflight, fast_status)
 
+    def test_real_sealed_record_and_no_test_cli_packages(self) -> None:
+        """兼容真实 unit_records.seal 自摘要与 3 个纯 CLI 无测试命令包的 ? [no test files] 输出，同时拒绝带测试包报 ?。"""
+        from tools.ci.unit_records import seal
+        from tools.upstream_merge.canonical import sha256_bytes
+        from tools.upstream_merge.fast_attribution import EGRESS_SPEC_NO_TEST_COMMAND_PACKAGES
+
+        run_dir = self.root / "sealed-run"
+        logs_dir = run_dir / "logs"
+        units_dir = run_dir / "units"
+        logs_dir.mkdir(parents=True)
+        units_dir.mkdir(parents=True)
+        # 在临时根下创建 3 个纯 CLI 目录（无 *_test.go）和 1 个带测试的目录
+        for pkg in EGRESS_SPEC_NO_TEST_COMMAND_PACKAGES:
+            (self.root / "backend" / pkg).mkdir(parents=True, exist_ok=True)
+        (self.root / "backend" / "cmd" / "egressscan").mkdir(parents=True, exist_ok=True)
+        (self.root / "backend" / "cmd" / "egressscan" / "main_test.go").write_text("package main\n", encoding="utf-8")
+
+        stem = "egress-spec:egress-spec-go-test"
+        unit_log = logs_dir / f"{stem}.log"
+        stdout_path = units_dir / f"{stem}.stdout.log"
+        stderr_path = units_dir / f"{stem}.stderr.log"
+        sidecar_path = units_dir / f"{stem}.sidecar.json"
+        record_path = units_dir / f"{stem}.record.json"
+
+        lines = [f"ok  \t{MODULE}/internal/officialegress\t0.100s"]
+        for pkg in self.extra_pkgs:
+            if pkg in EGRESS_SPEC_NO_TEST_COMMAND_PACKAGES:
+                lines.append(f"?   \t{MODULE}/{pkg}\t[no test files]")
+            else:
+                lines.append(f"ok  \t{MODULE}/{pkg}\t0.100s")
+        stdout_text = "\n".join(lines) + "\n"
+        unit_log.write_text(stdout_text, encoding="utf-8")
+        stdout_path.write_text(stdout_text, encoding="utf-8")
+        stderr_path.write_text("", encoding="utf-8")
+
+        pkgs = list(fast_lane.REQUIRED_EGRESS_GO_TEST_PACKAGES)
+        sidecar_payload = {
+            "schema_version": "egress-spec-go-test-sidecar/v1",
+            "command": ["go", "test", *pkgs, "-count=1"],
+            "packages": pkgs,
+            "tags": "default",
+            "goflags": "",
+            "toolchain": {"go": "go1.27.5"},
+            "offline": {
+                "GOPROXY": "off",
+                "GOSUMDB": "off",
+                "GONOPROXY": "none",
+                "GOVCS": "*:off",
+                "GOTOOLCHAIN": "local",
+            },
+            "commit": self.commit,
+            "tree": self.tree,
+            "exit_code": 0,
+            "truncated": False,
+            "stdout": {"path": str(stdout_path), "sha256": sha256_bytes(stdout_text.encode("utf-8")), "bytes": len(stdout_text.encode("utf-8"))},
+            "stderr": {"path": str(stderr_path), "sha256": sha256_bytes(b""), "bytes": 0},
+        }
+        sidecar_bytes = (json.dumps(sidecar_payload) + "\n").encode("utf-8")
+        sidecar_path.write_bytes(sidecar_bytes)
+
+        sealed_record = seal(
+            {
+                "unit_id": stem,
+                "sidecar": {"path": str(sidecar_path), "sha256": sha256_bytes(sidecar_bytes), "bytes": len(sidecar_bytes)},
+            },
+            "record_sha256",
+        )
+        record_path.write_text(json.dumps(sealed_record, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+        summary_path = run_dir / "summary.json"
+        summary_path.write_text(
+            json.dumps({
+                "units": [
+                    {
+                        "unit_id": stem,
+                        "passed": True,
+                        "exit_code": 0,
+                        "log": str(unit_log),
+                        "record_sha256": sealed_record["record_sha256"],
+                    }
+                ],
+                "units_not_run": [],
+                "diagnostic": [],
+            }),
+            encoding="utf-8",
+        )
+        preflight, fast_status = self._build_pair(unit_passed=True)
+        fast_status["steps"][0]["evidence"]["unit_summary_path"] = str(summary_path)
+        res = fast_lane.verify_preflight_delegation(preflight, fast_status)
+        self.assertEqual(res["result"], "verified")
+
+        # 篡改 sealed record 字段须被 seal_ok 拦截
+        tampered = dict(sealed_record, unit_id="tampered")
+        record_path.write_text(json.dumps(tampered, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+        with self.assertRaisesRegex(UpstreamMergeError, "record.json 摘要不匹配"):
+            fast_lane.verify_preflight_delegation(preflight, fast_status)
+
+        # 恢复 record，若纯 CLI 目录里新增了 *_test.go 却仍输出 [no test files]，必须拒绝
+        record_path.write_text(json.dumps(sealed_record, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+        fake_test = self.root / "backend" / "cmd" / "egressbindingdump" / "x_test.go"
+        fake_test.write_text("package main\n", encoding="utf-8")
+        with self.assertRaisesRegex(UpstreamMergeError, "额外 8 个命令包"):
+            fast_lane.verify_preflight_delegation(preflight, fast_status)
+
 
 if __name__ == "__main__":
     unittest.main()

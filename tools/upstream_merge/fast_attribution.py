@@ -55,6 +55,33 @@ EGRESS_SPEC_EXTRA_COMMAND_PACKAGES = (
     "cmd/egressseal",
     "cmd/egressscan",
 )
+# 上述 8 个命令包中本身无 *_test.go 的纯 CLI 工具包（go test 编译验证通过后输出 `? ... [no test files]`）。
+EGRESS_SPEC_NO_TEST_COMMAND_PACKAGES = frozenset((
+    "cmd/egressreleasegraphdump",
+    "cmd/egressbindingdump",
+    "cmd/egressconflictinventory",
+))
+
+
+def extra_command_package_passed(segment: "_Segment", repository_root: Path | None = None) -> bool:
+    """判断额外命令包的 go test 段落是否独立通过（含无测试文件的纯编译 CLI 包校验）。"""
+
+    relative = _relative_package(segment.package)
+    if relative is None:
+        return False
+    if segment.verdict == "ok":
+        return True
+    if (
+        segment.verdict == "?"
+        and "[no test files]" in segment.rest
+        and relative in EGRESS_SPEC_NO_TEST_COMMAND_PACKAGES
+    ):
+        if repository_root is not None:
+            pkg_dir = repository_root / "backend" / relative
+            if not pkg_dir.is_dir() or any(pkg_dir.glob("*_test.go")):
+                return False
+        return True
+    return False
 
 # 失败信息的每一条形如 ``upstream_v0180_source_transition_test.go:120: …``：取出测试源文件名与文字。
 _FAIL_ENTRY_RE = re.compile(r"^(?P<file>[\w.-]+_test\.go):\d+:\s?(?P<text>.*)$")
@@ -331,12 +358,12 @@ def classify_go_test_output(
             "go test 输出的包结果行之外出现 panic、信号、超时或编译错误迹象",
             evidence=dict(evidence or {}),
         )
-    # 若要求额外命令包独立通过，必须逐包在 ok 段落里核实，不能缺失、跳过或失败。
+    # 若要求额外命令包独立通过，必须逐包在 ok 段落（或无测试文件的受审纯 CLI 包 ? [no test files]）里核实，不能缺失、跳过或失败。
     if require_extra_packages_passed:
         passed_rel = {
             _relative_package(seg.package)
             for seg in segments
-            if seg.verdict == "ok" and _relative_package(seg.package) is not None
+            if extra_command_package_passed(seg, repository_root)
         }
         missing_extra = [pkg for pkg in require_extra_packages_passed if pkg not in passed_rel]
         if missing_extra:
