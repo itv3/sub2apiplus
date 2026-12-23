@@ -182,13 +182,6 @@ func validateUpstreamSourceTransitionGenericNodeCurrentDigestsFromRoot(repoRoot 
 	return nil
 }
 
-func validateUpstreamSourceTransitionGenericNode(node upstreamSourceTransitionGenericNode) error {
-	if err := validateUpstreamSourceTransitionGenericNodeStructure(node); err != nil {
-		return err
-	}
-	return validateUpstreamSourceTransitionGenericNodeCurrentDigests(node)
-}
-
 func validateUpstreamSourceTransitionGenericEntryStructure(entry upstreamSourceTransitionGenericEntry) error {
 	if strings.TrimSpace(entry.Path) == "" || filepath.IsAbs(filepath.FromSlash(entry.Path)) ||
 		strings.HasPrefix(filepath.ToSlash(entry.Path), "../") || strings.TrimSpace(entry.Reason) == "" {
@@ -238,13 +231,6 @@ func validateUpstreamSourceTransitionGenericEntryDigest(repoRoot string, entry u
 		return errors.New("上游 source-transition 节点当前摘要不一致：" + entry.Path)
 	}
 	return nil
-}
-
-func validateUpstreamSourceTransitionGenericEntry(entry upstreamSourceTransitionGenericEntry) error {
-	if err := validateUpstreamSourceTransitionGenericEntryStructure(entry); err != nil {
-		return err
-	}
-	return validateUpstreamSourceTransitionGenericEntryDigest("../../..", entry)
 }
 
 // upstreamSourceTransitionGenericIssuedAt 核对签发时间：v3 节点必须写明 UTC 秒级签发时间且不晚于校验时刻，

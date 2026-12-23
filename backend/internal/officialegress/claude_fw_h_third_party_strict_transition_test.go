@@ -159,16 +159,6 @@ func validateClaudeFWHThirdPartyStrictTestStructure(
 	return validateClaudeFWHThirdPartyStrictTransitionEntriesStructure(receipt.Transitions)
 }
 
-func validateClaudeFWHThirdPartyStrictTest(
-	receipt claudeFWHThirdPartyStrictTransitionReceipt,
-	raw []byte,
-) error {
-	if err := validateClaudeFWHThirdPartyStrictTestStructure(receipt, raw); err != nil {
-		return err
-	}
-	return validateClaudeFWHThirdPartyStrictTransitionEntriesCurrentDigests(receipt.Transitions)
-}
-
 // validateClaudeFWHThirdPartyStrictTransitionEntriesStructure 校验 transition 条目完整性与路径排序去重，不读取工作树源码文件。
 func validateClaudeFWHThirdPartyStrictTransitionEntriesStructure(
 	transitions []changeset4SourceTransitionEntry,
@@ -213,15 +203,6 @@ func validateClaudeFWHThirdPartyStrictTransitionEntriesCurrentDigests(
 		}
 	}
 	return nil
-}
-
-func validateClaudeFWHThirdPartyStrictTransitionEntries(
-	transitions []changeset4SourceTransitionEntry,
-) error {
-	if err := validateClaudeFWHThirdPartyStrictTransitionEntriesStructure(transitions); err != nil {
-		return err
-	}
-	return validateClaudeFWHThirdPartyStrictTransitionEntriesCurrentDigests(transitions)
 }
 
 func validateClaudeFWHThirdPartyStrictSafety(

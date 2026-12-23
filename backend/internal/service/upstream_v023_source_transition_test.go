@@ -203,13 +203,6 @@ func validateUpstreamV023SourceTransitionEntryServiceDigest(repoRoot string, ent
 	return nil
 }
 
-func validateUpstreamV023SourceTransitionEntryService(entry upstreamV023SourceTransitionEntryService) error {
-	if err := validateUpstreamV023SourceTransitionEntryServiceStructure(entry); err != nil {
-		return err
-	}
-	return validateUpstreamV023SourceTransitionEntryServiceDigest("../../..", entry)
-}
-
 func upstreamV023DigestPointerService(value *string) bool {
 	return value != nil && validOpenAIReplayOOMRepairServiceSHA(*value)
 }

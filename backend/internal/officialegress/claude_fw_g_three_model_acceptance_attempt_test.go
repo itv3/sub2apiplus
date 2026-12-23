@@ -264,15 +264,6 @@ func validateClaudeFWGThreeModelAcceptanceTransitionCurrentDigest(
 	return nil
 }
 
-func validateClaudeFWGThreeModelAcceptanceTransition(
-	receipt claudeFWGThreeModelAcceptanceAttemptReceipt,
-) error {
-	if err := validateClaudeFWGThreeModelAcceptanceTransitionStructure(receipt); err != nil {
-		return err
-	}
-	return validateClaudeFWGThreeModelAcceptanceTransitionCurrentDigest(receipt.Transitions[0])
-}
-
 func claudeFWGThreeModelAcceptanceAttemptSupersedes(
 	path string,
 	priorDigest string,

@@ -180,17 +180,6 @@ func validateClaudeFWHResponseRequestIDCurrentDigests(
 	return nil
 }
 
-func validateClaudeFWHResponseRequestIDReceipt(
-	receipt claudeFWHResponseRequestIDReceipt,
-	raw []byte,
-	testTransition bool,
-) error {
-	if err := validateClaudeFWHResponseRequestIDReceiptStructure(receipt, raw, testTransition); err != nil {
-		return err
-	}
-	return validateClaudeFWHResponseRequestIDCurrentDigests(receipt.Transitions)
-}
-
 func parseClaudeFWHResponseRequestIDReceipts() (
 	[]claudeFWHResponseRequestIDReceipt,
 	error,

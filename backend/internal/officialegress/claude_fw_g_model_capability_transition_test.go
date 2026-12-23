@@ -352,15 +352,6 @@ func validateClaudeFWGModelCapabilityTransitionsCurrentDigests(
 	return nil
 }
 
-func validateClaudeFWGModelCapabilityTransitions(
-	transitions []changeset4SourceTransitionEntry,
-) error {
-	if err := validateClaudeFWGModelCapabilityTransitionsStructure(transitions); err != nil {
-		return err
-	}
-	return validateClaudeFWGModelCapabilityTransitionsCurrentDigests(transitions)
-}
-
 const EMPTYFileSHA256ForTest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
 func claudeFWGModelCapabilityTransitionSupersedes(

@@ -314,15 +314,6 @@ func validateClaudeFWGThreeModelAcceptanceCurrentDigests(
 	return nil
 }
 
-func validateClaudeFWGThreeModelAcceptanceHistory(
-	receipt claudeFWGThreeModelAcceptanceReceipt,
-) error {
-	if err := validateClaudeFWGThreeModelAcceptanceHistoryStructure(receipt); err != nil {
-		return err
-	}
-	return validateClaudeFWGThreeModelAcceptanceCurrentDigests(receipt.Transitions)
-}
-
 func validateClaudeFWGThreeModelAcceptanceCoverage(
 	receipt claudeFWGThreeModelAcceptanceReceipt,
 ) error {

@@ -202,13 +202,6 @@ func validateUpstreamV023SourceTransitionEntryDigest(repoRoot string, entry upst
 	return nil
 }
 
-func validateUpstreamV023SourceTransitionEntry(entry upstreamV023SourceTransitionEntry) error {
-	if err := validateUpstreamV023SourceTransitionEntryStructure(entry); err != nil {
-		return err
-	}
-	return validateUpstreamV023SourceTransitionEntryDigest("../../..", entry)
-}
-
 func upstreamV023DigestPointer(value *string) bool {
 	return value != nil && receiptSHA256(*value)
 }
