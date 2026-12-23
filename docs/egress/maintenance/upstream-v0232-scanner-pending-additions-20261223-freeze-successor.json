@@ -1,0 +1,48 @@
+{
+  "base_commit": "3d257442df3e669495867b47120ff0504ca3e640",
+  "changed_path_count": 3,
+  "current_commit": "24d98cf519e255ab2725df4afb1edca9bcedd6de",
+  "deleted_frozen_paths": [],
+  "extra_worktree_paths": [],
+  "frozen_edge_count": 7554,
+  "frozen_path_count": 2452,
+  "identity_sha256": "3e9a30d5b583bbe6720b3b9daceb4dec6910083761a2b4b78198022cfd75b4ff",
+  "issued_at_utc": "2026-12-23T18:15:00Z",
+  "mode": "commit",
+  "required_manual_actions": [
+    {
+      "action_kind": "single_hop_file",
+      "file": "docs/egress/maintenance/scanner-algorithm-successor.json",
+      "instruction": "from_sha256 固定为 bootstrap-inventory-lock.json 的 scanner_algorithm_sha256，把 to_sha256 改写为当前非测试 Go 源码的算法摘要，source_transition 指向本次收据，reviewed_by 与 reason 写明审阅来源；同一文件只能表达一跳。合并前预先登记上游新增发送点时，预检写出的登记补丁（sink-registration-draft）已含这一跳。",
+      "path": "backend/cmd/egressscan/post_bootstrap_acceptance.go",
+      "rule_id": "scanner-algorithm-successor",
+      "verification": [
+        "cd backend && go run ./cmd/egressscan -mode self-test",
+        "make check-egress-spec-ci"
+      ]
+    }
+  ],
+  "result": "manual_actions_required",
+  "safety": {
+    "deployment_performed": false,
+    "live_account_used": false,
+    "official_egress_profile_changed": false,
+    "production_config_changed": false,
+    "wire_or_persona_selection_changed": false
+  },
+  "schema_version": "official-egress-upstream-freeze-successor/v1",
+  "scope": "upstream-v0232-scanner-pending-additions-20261223-freeze-successor",
+  "transitions": [],
+  "unregistered_path_count": 3,
+  "unregistered_paths": [
+    "backend/cmd/egressscan/post_bootstrap_acceptance.go",
+    "backend/cmd/egressscan/post_bootstrap_acceptance_test.go",
+    "docs/egress/maintenance/scanner-algorithm-successor.json"
+  ],
+  "verification": [
+    "go test ./internal/officialegress -run 'Frozen|Transition|Successor|Drift|Retirement' -count=1",
+    "go test ./internal/service -run 'Frozen|Transition|Successor|Drift' -count=1",
+    "make check-egress-spec-ci",
+    "cd backend && go run ./cmd/egressscan -mode self-test"
+  ]
+}
