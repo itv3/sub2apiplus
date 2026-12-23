@@ -1,8 +1,8 @@
 {
   "schema_version": "official-egress-scanner-algorithm-successor/v1",
   "from_sha256": "cde48d629935dae1d3add70cdb76aeeac6a2a127b041476b8e279869bdf26767",
-  "to_sha256": "1740f601390be4ce41a4d9c32310059a76dbdd8bda714fde285cd0d0a4802575",
-  "source_transition": "docs/egress/maintenance/upstream-v0218-scanner-pending-additions-20261024-freeze-successor.json",
-  "reviewed_by": "sub2api-v0.2.18-merge-scanner-pending-additions",
-  "reason": "上游 v0.2.18 合并前在主干预先登记纯新增发送点：1 个范围外发送点（upstream-v0218-round-trip）按 mergeGroup upstream-v0218-additions 登记“合并前整组缺失、合并后整组齐全”；不改写 bootstrap inventory；单跳从 bootstrap lock 摘要承接到当前扫描器摘要（sink-registration-draft 起草）。"
+  "to_sha256": "2b23989ed1a305f801cb4c87932c2967f39a58ba98d854a8d823902f4afc7706",
+  "source_transition": "docs/egress/maintenance/upstream-v0232-scanner-pending-additions-20261223-freeze-successor.json",
+  "reviewed_by": "sub2api-v0.2.32-merge-scanner-pending-additions",
+  "reason": "上游 v0.2.32 合并前在主干预先登记纯新增发送点：5 个范围外发送点（ExaProvider.Search、SearchAPIProvider.Search、GeminiMessagesCompatService.ForwardInteractions、GeminiMessagesCompatService.forwardClaudeBodyAsOpenAI、UpstreamBillingProbeService.fetchBilling）按 mergeGroup upstream-v0232-additions 登记“合并前整组缺失、合并后整组齐全”；不改写 bootstrap inventory；单跳从 bootstrap lock 摘要承接到当前扫描器摘要。"
 }

@@ -211,3 +211,126 @@ func TestReviewedPostBootstrapSinkAdditionPendingGroupIsAllOrNothing(t *testing.
 		t.Fatalf("各组都已齐全不应失败：%v", problems)
 	}
 }
+
+// TestUpstreamV0232PendingAdditionsGroupContractAndClassification 验证 v0232 合并前预登记组
+// 精确覆盖 5 个核实后的范围外发送点，且现有 classify 规则对其分类结果与预登记边界完全一致、
+// 不触发 legacy_observe 到期字段，部分出现或字段漂移均失败关闭。
+func TestUpstreamV0232PendingAdditionsGroupContractAndClassification(t *testing.T) {
+	const groupName = "upstream-v0232-additions"
+
+	expectedSinks := []struct {
+		candidateID string
+		file        string
+		function    string
+		sinkKind    string
+	}{
+		{
+			candidateID: "github.com/Wei-Shaw/sub2api/internal/pkg/websearch.*ExaProvider.Search@backend/internal/pkg/websearch/exa.go#net_http_client_do#1",
+			file:        "backend/internal/pkg/websearch/exa.go",
+			function:    "*ExaProvider.Search",
+			sinkKind:    "net_http_client_do",
+		},
+		{
+			candidateID: "github.com/Wei-Shaw/sub2api/internal/pkg/websearch.*SearchAPIProvider.Search@backend/internal/pkg/websearch/searchapi.go#net_http_client_do#1",
+			file:        "backend/internal/pkg/websearch/searchapi.go",
+			function:    "*SearchAPIProvider.Search",
+			sinkKind:    "net_http_client_do",
+		},
+		{
+			candidateID: "github.com/Wei-Shaw/sub2api/internal/service.*GeminiMessagesCompatService.ForwardInteractions@backend/internal/service/gemini_interactions_service.go#facade_http_upstream_do#1",
+			file:        "backend/internal/service/gemini_interactions_service.go",
+			function:    "*GeminiMessagesCompatService.ForwardInteractions",
+			sinkKind:    "facade_http_upstream_do",
+		},
+		{
+			candidateID: "github.com/Wei-Shaw/sub2api/internal/service.*GeminiMessagesCompatService.forwardClaudeBodyAsOpenAI@backend/internal/service/gemini_chat_completions_compat_service.go#facade_http_upstream_do#1",
+			file:        "backend/internal/service/gemini_chat_completions_compat_service.go",
+			function:    "*GeminiMessagesCompatService.forwardClaudeBodyAsOpenAI",
+			sinkKind:    "facade_http_upstream_do",
+		},
+		{
+			candidateID: "github.com/Wei-Shaw/sub2api/internal/service.*UpstreamBillingProbeService.fetchBilling@backend/internal/service/upstream_billing_probe.go#facade_http_upstream_do_tls#1",
+			file:        "backend/internal/service/upstream_billing_probe.go",
+			function:    "*UpstreamBillingProbeService.fetchBilling",
+			sinkKind:    "facade_http_upstream_do_tls",
+		},
+	}
+
+	registered := make(map[string]postBootstrapSinkAddition)
+	for _, addition := range reviewedPostBootstrapSinkAdditions {
+		if addition.mergeGroup != groupName {
+			continue
+		}
+		if _, dup := registered[addition.candidateID]; dup {
+			t.Fatalf("%s 存在重复登记：%s", groupName, addition.candidateID)
+		}
+		registered[addition.candidateID] = addition
+	}
+	if len(registered) != len(expectedSinks) {
+		t.Fatalf("%s 登记条数=%d，期望 %d", groupName, len(registered), len(expectedSinks))
+	}
+
+	rawRecords := make([]SinkRecord, 0, len(expectedSinks))
+	for _, spec := range expectedSinks {
+		addition, ok := registered[spec.candidateID]
+		if !ok {
+			t.Fatalf("%s 缺少精确发送点：%s", groupName, spec.candidateID)
+		}
+		if !addition.absentBeforeMerge {
+			t.Fatalf("%s 必须标记 absentBeforeMerge=true：%s", groupName, spec.candidateID)
+		}
+		if addition.persona != "out-of-scope" || addition.runtimeSinkID != "" ||
+			addition.purpose != "" || addition.endpointEvidence != "not_applicable" ||
+			addition.sinkKind != spec.sinkKind || addition.backend != "-" ||
+			addition.targetBackend != "-" || addition.enforcementState != "not_applicable" {
+			t.Fatalf("%s 安全边界字段异常：%+v", spec.candidateID, addition)
+		}
+		rawRecords = append(rawRecords, SinkRecord{
+			ScanCandidateID: spec.candidateID,
+			File:            spec.file,
+			Func:            spec.function,
+			SinkKind:        spec.sinkKind,
+		})
+	}
+
+	classified, unclassified := applyClassification(rawRecords)
+	if len(unclassified) != 0 {
+		t.Fatalf("%s 存在未命中 classify 规则的候选：%v", groupName, unclassified)
+	}
+	if len(classified) != len(expectedSinks) {
+		t.Fatalf("%s 分类后条数=%d，期望 %d", groupName, len(classified), len(expectedSinks))
+	}
+
+	// 验证经 classify.go 实际分类后的记录在整组齐全时通过验收，且不带 legacy_observe 到期字段。
+	oldByID, currentByID := postBootstrapAcceptanceFixture()
+	for _, rec := range classified {
+		if rec.ExpiryCondition != "" || rec.EnforcementState != "not_applicable" {
+			t.Fatalf("%s 范围外候选不应携带到期条件或非 not_applicable 状态：%+v", rec.ScanCandidateID, rec)
+		}
+		currentByID[rec.ScanCandidateID] = rec
+	}
+	accepted, problems := validateReviewedPostBootstrapSinkAcceptance(oldByID, currentByID)
+	if len(problems) != 0 {
+		t.Fatalf("%s 经 classify 分类后整组齐全不应失败：%v", groupName, problems)
+	}
+	for _, rec := range classified {
+		if _, ok := accepted.acceptedAdded[rec.ScanCandidateID]; !ok {
+			t.Fatalf("%s 候选未被接受：%s", groupName, rec.ScanCandidateID)
+		}
+	}
+
+	// 只出现 1/5 条必须被拒绝。
+	_, partialOne := postBootstrapAcceptanceFixture()
+	partialOne[classified[0].ScanCandidateID] = classified[0]
+	if _, problems := validateReviewedPostBootstrapSinkAcceptance(oldByID, partialOne); len(problems) == 0 {
+		t.Fatalf("%s 只出现 1/%d 条未被拒绝", groupName, len(classified))
+	}
+
+	// 出现后 sinkKind 漂移必须被拒绝。
+	mutated := classified[0]
+	mutated.SinkKind = "facade_http_upstream_do"
+	currentByID[mutated.ScanCandidateID] = mutated
+	if _, problems := validateReviewedPostBootstrapSinkAcceptance(oldByID, currentByID); len(problems) == 0 {
+		t.Fatalf("%s 出现后 sinkKind 漂移未被拒绝", groupName)
+	}
+}
