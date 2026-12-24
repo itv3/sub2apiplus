@@ -110,7 +110,7 @@ func (s *CodexThirdPartyCatalogService) buildCompositeLocalBase(ctx context.Cont
 	if err != nil {
 		return nil, fmt.Errorf("build composite local codex catalog: %w", err)
 	}
-	body, _, err = mergeConfiguredCodexModelsManifest(body, nil, group.ModelAllowlist.Models, group.ModelAllowlistEnabled())
+	body, _, err = mergeConfiguredCodexModelsManifest(body, nil, group.ModelAllowlist.Models, group.ModelAllowlistEnabled(), s.channels.modelListingFilter(ctx, group.ID), true)
 	if err != nil {
 		return nil, fmt.Errorf("filter composite local codex catalog: %w", err)
 	}

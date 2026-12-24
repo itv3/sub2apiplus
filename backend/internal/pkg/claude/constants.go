@@ -33,6 +33,7 @@ const (
 	BetaContextManagement           = "context-management-2025-06-27"
 	BetaThinkingBindingControls     = "thinking-binding-controls-2026-08-01"
 	BetaMidConversationOutputConfig = "mid-conversation-output-config-2026-07-01"
+	BetaPerTurnControl              = "per-turn-control-2026-07-01"
 	BetaExtendedCacheTTL            = "extended-cache-ttl-2025-04-11"
 
 	// server-side refusal fallback beta 字段族（beta Messages API 专有）。
@@ -182,6 +183,12 @@ var DefaultModels = []Model{
 		CreatedAt:   "2026-05-29T00:00:00Z",
 	},
 	{
+		ID:          "claude-opus-5-6",
+		Type:        "model",
+		DisplayName: "Claude Opus 5.6",
+		CreatedAt:   "2026-12-21T00:00:00Z",
+	},
+	{
 		ID:          "claude-opus-5-5",
 		Type:        "model",
 		DisplayName: "Claude Opus 5.5",
@@ -192,6 +199,12 @@ var DefaultModels = []Model{
 		Type:        "model",
 		DisplayName: "Claude Opus 5",
 		CreatedAt:   "2026-07-25T00:00:00Z",
+	},
+	{
+		ID:          "claude-sonnet-5-6",
+		Type:        "model",
+		DisplayName: "Claude Sonnet 5.6",
+		CreatedAt:   "2026-12-21T00:00:00Z",
 	},
 	{
 		ID:          "claude-sonnet-5-5",
@@ -241,7 +254,7 @@ func DefaultModelIDs() []string {
 }
 
 // DefaultTestModel 测试时使用的默认模型
-const DefaultTestModel = "claude-sonnet-4-5-20250929"
+const DefaultTestModel = "claude-sonnet-4-6"
 
 // ModelIDOverrides Claude OAuth 请求需要的模型 ID 映射
 var ModelIDOverrides = map[string]string{

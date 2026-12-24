@@ -23,6 +23,12 @@ import (
 //go:embed codex_third_party_profiles.json
 var codexThirdPartyProfilesJSON []byte
 
+// Kimi 和 GLM 使用已审核的第三方模板，不随上游默认模型模板滚动。
+// 资源来自本分支原有模板的实际输出，buildEntry 仍逐条核对档案摘要。
+//
+//go:embed codex_third_party_instructions.txt
+var codexThirdPartyInstructions string
+
 // codexThirdPartyDeepSeekOfficialModelsJSON 是 DeepSeek 官方 Codex 教程里的 models.json 原文（逐字保存）。
 // 档案用 official_entry 指向其中的条目：网关下发的条目就是官方条目本身，只替换 slug 与 display_name
 // （对外名以上游叫法为准），其余逐键逐值保持官方写法，官方没有的键也不会被补出来。
@@ -374,6 +380,8 @@ func codexThirdPartyRuntimeTemplate(p *codexThirdPartyProfile) (template string,
 	if p.Official {
 		// 官方条目自带指令文本，直接取条目里的 instructions_template。
 		template, _ = codexThirdPartyOfficialTemplate(p.ModelInfo)
+	} else if p.ID == "kimi-k3" || p.ID == "glm-5.3" {
+		template = codexThirdPartyInstructions
 	} else {
 		template = codexInstructionsTemplateForModel(p.UpstreamModels[0])
 	}

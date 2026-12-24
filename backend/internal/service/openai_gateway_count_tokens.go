@@ -4,14 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openaivideo"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 	"github.com/tiktoken-go/tokenizer"
@@ -50,6 +51,13 @@ func (s *OpenAIGatewayService) ForwardResponsesInputTokens(
 	account *Account,
 	body []byte,
 ) error {
+	// 服务层直调兜底：含托管视频引用或暂存视频上下文时硬关闭拒绝，不得进入本地估算或上游发送。
+	if _, hosted, _ := openaivideo.Reference(body); hosted || openaivideo.File(ctx) != nil {
+		if c != nil && !c.Writer.Written() {
+			writeOpenAIResponsesInputTokensError(c, http.StatusUnprocessableEntity, "invalid_request_error", openaivideo.ErrUnsupported.Error())
+		}
+		return openaivideo.ErrUnsupported
+	}
 	if account == nil {
 		writeOpenAIResponsesInputTokensError(c, http.StatusServiceUnavailable, "api_error", "No available OpenAI accounts")
 		return fmt.Errorf("responses input_tokens: missing account")
@@ -92,9 +100,11 @@ func (s *OpenAIGatewayService) ForwardResponsesInputTokens(
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
 	if err != nil {
-		writeOpenAIResponsesInputTokensError(c, http.StatusBadGateway, "upstream_error", "Failed to read response")
+		if !errors.Is(err, ErrUpstreamResponseBodyTooLarge) {
+			writeOpenAIResponsesInputTokensError(c, http.StatusBadGateway, "upstream_error", "Failed to read response")
+		}
 		return fmt.Errorf("responses input_tokens: read upstream response: %w", err)
 	}
 
@@ -152,7 +162,7 @@ func prepareNativeOpenAIInputTokensCountRequest(body []byte, account *Account) (
 func shouldEstimateOpenAIInputTokensLocally(account *Account) bool {
 	// OAuth 账号（含官方出站账号）不向上游发 count_tokens 探测，保留本分支行为；
 	// 上游把 IsCNProvider 泛化为按入站协议分流的供应商（RoutesProtocolByInbound），一并采纳。
-	if account == nil || account.IsGrok() || account.RoutesProtocolByInbound() || account.Type == AccountTypeOAuth || account.Type == AccountTypeUpstream {
+	if account == nil || account.IsGrok() || account.IsMultiProtocolAPIKey() || account.RoutesProtocolByInbound() || account.Type == AccountTypeOAuth || account.Type == AccountTypeUpstream {
 		return true
 	}
 	if account.Type != AccountTypeAPIKey {
@@ -273,13 +283,17 @@ func (s *OpenAIGatewayService) ForwardCountTokensAsAnthropic(
 	// count_tokens 为 "Anthropic only"，Kimi/智谱亦无任何文档承诺。转发上游
 	// 只会常态 404，且错误还会流入账号处置逻辑误伤整账号调度；Claude Code
 	// 高频调用此端点，本地 tiktoken 估算是与 Grok 一致的既有方案。
-	if account.IsMultiProtocolAPIKey() {
+	// Ollama Cloud 同因：其 Anthropic 兼容层同样未提供该端点（上游只有
+	// /v1/responses/input_tokens），转发同样只会得到 404。
+	// Grok 无 input_tokens 端点且 GetOpenAIBaseURL 为空：composite 兼容族账号池
+	// 可选中 grok 账号，若放行会把 xAI 凭据发往 api.openai.com。
+	if account.IsMultiProtocolAPIKey() || account.IsGrok() {
 		estimated, err := estimateAnthropicCountTokensLocally(body)
 		if err != nil {
 			writeAnthropicCountTokensError(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
-			return fmt.Errorf("count_tokens: estimate cn provider input tokens: %w", err)
+			return fmt.Errorf("count_tokens: estimate input tokens locally: %w", err)
 		}
-		logger.L().Debug("openai count_tokens: cn provider local estimate",
+		logger.L().Debug("openai count_tokens: local estimate",
 			zap.Int64("account_id", account.ID),
 			zap.Int("estimated_input_tokens", estimated),
 		)
@@ -342,9 +356,11 @@ func (s *OpenAIGatewayService) ForwardCountTokensAsAnthropic(
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, anthropicTooLargeError)
 	if err != nil {
-		writeAnthropicCountTokensError(c, http.StatusBadGateway, "upstream_error", "Failed to read response")
+		if !errors.Is(err, ErrUpstreamResponseBodyTooLarge) {
+			writeAnthropicCountTokensError(c, http.StatusBadGateway, "upstream_error", "Failed to read response")
+		}
 		return fmt.Errorf("read input_tokens response: %w", err)
 	}
 
@@ -416,7 +432,9 @@ func prepareOpenAIInputTokensCountRequest(
 	billingModel := resolveOpenAIForwardModel(account, normalizedModel, strings.TrimSpace(defaultMappedModel))
 	upstreamModel := normalizeOpenAIModelForUpstream(account, billingModel)
 
-	responsesReq, err := apicompat.AnthropicToResponses(&anthropicReq)
+	responsesReq, err := apicompat.AnthropicToResponsesWithOptions(&anthropicReq, apicompat.AnthropicToResponsesOptions{
+		DeferReasoningEffortValidation: true,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("convert anthropic request to responses: %w", err)
 	}
@@ -492,7 +510,7 @@ func (s *OpenAIGatewayService) buildInputTokensUpstreamRequest(
 	}
 
 	// 账号级请求头覆写（仅 openai api_key 账号启用时生效；OAuth 路径 no-op）
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverridesWithContext(req.Context(), req.Header)
 
 	return req, nil
 }

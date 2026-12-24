@@ -28,7 +28,8 @@ const concretePlatforms = [
   'typesafe',
   'command_code',
   'cline',
-  'custom'
+  'custom',
+  'ollama_cloud'
 ]
 
 describe('platform option catalogs', () => {
@@ -61,11 +62,11 @@ describe('platform catalog with a newly registered platform', () => {
     expect(listPlatformIds()).toEqual(concretePlatforms)
     expect(compositePrecedencePlatformIds()).toEqual([
       'anthropic', 'gemini', 'openai', 'antigravity', 'grok',
-      'kimi', 'zhipu', 'deepseek', 'minimax', 'opencode_go', 'typesafe', 'command_code', 'cline', 'custom'
+      'kimi', 'zhipu', 'deepseek', 'minimax', 'opencode_go', 'typesafe', 'command_code', 'cline', 'custom', 'ollama_cloud'
     ])
     expect(CONCRETE_PLATFORM_OPTIONS.map((option) => option.label)).toEqual([
       'Anthropic', 'OpenAI', 'Gemini', 'Antigravity', 'Grok',
-      'Kimi', 'Zhipu GLM', 'DeepSeek', 'MiniMax', 'OpenCode', 'TypeSafe / Jev', 'Command Code', 'Cline', '自定义多协议'
+      'Kimi', 'Zhipu GLM', 'DeepSeek', 'MiniMax', 'OpenCode', 'TypeSafe / Jev', 'Command Code', 'Cline', '自定义多协议', 'Ollama Cloud'
     ])
     expect(platformLabel('zhipu')).toBe('Zhipu GLM')
     // 自定义多协议平台的展示名来自后端平台清单（domain/platforms.go），不随界面语言变化。

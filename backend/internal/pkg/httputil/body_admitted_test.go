@@ -105,7 +105,7 @@ func TestAdmittedNormalizationReservesBeforeAllocating(t *testing.T) {
 		return rejected
 	}
 	allocations := testing.AllocsPerRun(3, func() {
-		got, err = normalizeLenientJSONRequestBody(body, int64(len(want)), reserve)
+		got, err = normalizeAdmittedLenientJSONRequestBody(body, int64(len(want)), reserve)
 	})
 	require.ErrorIs(t, err, rejected)
 	require.Nil(t, got)

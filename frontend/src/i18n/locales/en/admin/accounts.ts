@@ -174,6 +174,7 @@ export default {
         minimax: 'MiniMax',
         opencode_go: 'OpenCode',
         typesafe: 'TypeSafe / Jev',
+        ollama_cloud: 'Ollama Cloud',
       },
       // Custom multi-protocol platform: API Key only, protocol fixed to adaptive,
       // every upstream endpoint is filled in by the administrator.
@@ -226,6 +227,7 @@ export default {
             example: 'Example: …/organization/org-0610bE2D…/projects/proj_0798F20…/api_keys → org-0610bE2D… goes into "Organization ID", proj_0798F20… into "Project ID"',
           },
         },
+        schedulingThresholdCreateHint: 'Optional: override the platform auto-pause threshold for this account (upstream usage-window percent). Leave unchecked to follow the system setting.',
         balance: 'Balance --',
         window5h: '5h',
         windowWeekly: '7d',
@@ -360,6 +362,16 @@ export default {
       usageWindowsHint: '"5h / 7d" are the upstream account\'s official rolling usage windows (e.g. OpenAI ChatGPT, Claude). They are imposed by the upstream provider on the account itself — not configured by sub2api, and unrelated to the models you map. Usage resets automatically once each window rolls over, and the limit cannot be lifted from within sub2api.',
       ollamaCloud: {
         title: 'Ollama Cloud usage',
+        accountMode: {
+          title: 'Account mode',
+          legacy: 'Legacy (rolling window)',
+          legacyDesc: 'Metered and monitored via the official 5h / 7d rolling windows',
+          credits: 'Credits (monthly pool)',
+          creditsDesc: 'Metered and monitored via a monthly USD credit pool',
+          monthlyCreditUsd: 'Monthly credit (USD)',
+          monthlyCreditUsdPlaceholder: 'e.g. 60',
+          monthlyCreditUsdInvalid: 'Monthly credit must be a positive number'
+        },
         sessionSecurityHint: 'The browser session is encrypted at rest and sent only to the fixed official settings URL.',
         configured: 'Configured',
         notConfigured: 'Not configured',
@@ -405,6 +417,7 @@ export default {
         expirySaveFailed: 'Failed to save the Cookie expiry',
         cookieExpiredShort: 'Cookie expired',
         balance: 'Balance',
+        monthlyPoolShort: 'Pool',
         models: 'Models',
         status: 'Status',
         updatedAt: 'Updated',
@@ -412,6 +425,11 @@ export default {
         unauthorized: 'Session expired',
         failed: 'Refresh failed',
         windowWithReset: '{percent} used, resets {reset}',
+        eligibleReason: {
+          platform_not_eligible: 'Platform is not in the Ollama Cloud usage allowlist',
+          wrong_account_type: 'Only API key accounts support usage queries',
+          unsupported_base_url: 'base_url is not the official ollama.com host; usage is unavailable'
+        },
         loadFailed: 'Failed to load Ollama Cloud usage settings',
         sessionSaved: 'Ollama browser session saved',
         sessionSaveFailed: 'Failed to save Ollama browser session',
@@ -434,6 +452,14 @@ export default {
         }
       },
       upstreamBilling: {
+        autoSyncGroup: 'Auto-sync upstream group name and notes',
+        autoSyncGroupHint: 'A successful probe replaces the local name and notes with any text the upstream provides. Account rate sync is controlled separately.',
+        syncGroup: 'Sync upstream group name and notes',
+        saveGroup: 'Sync and save upstream group name and notes',
+        groupCredentials: 'Enter the upstream URL and API key. Re-enter the key after changing the URL or proxy.',
+        groupUnavailable: 'The upstream returned no group name or description to sync.',
+        groupFailed: 'Failed to sync upstream group details',
+        groupSynced: 'Account name and notes synced',
         trustWarning: 'This rate is declared by the upstream site for the current API key. Sub2API cannot verify that it matches actual charges. The upstream site or an intermediary may return forged, stale, or modified data. Verify it against bills, balance changes, and actual usage.',
         autoProbe: 'Automatically probe upstream declared rate',
         autoProbeHint: 'Refresh the upstream declared rate on the global interval. This switch alone does not change the account rate.',
@@ -606,6 +632,8 @@ export default {
       testConnection: 'Test Connection',
       reAuthorize: 'Re-Authorize',
       refreshToken: 'Refresh Token',
+      refreshTokenHint: 'Tokens are refreshed automatically in the background. Frequent manual refreshes can race the automatic refresh and invalidate the token, pausing the account.',
+      refreshTokenFrequentWarning: 'Less than a minute since the last manual refresh: frequent refreshes can race the background auto-refresh and invalidate the token. Only retry when necessary.',
       noAccountsYet: 'No accounts yet',
       createFirstAccount: 'Create your first account to start using AI services.',
       tokenRefreshed: 'Token refreshed successfully',
@@ -746,12 +774,20 @@ export default {
         oauthPassthrough: 'Auto passthrough (auth only)',
         oauthPassthroughDesc:
           'When enabled, this OpenAI account uses automatic passthrough: the gateway forwards request/response as-is and only swaps auth, while keeping billing/concurrency/audit and necessary safety filtering.',
+        passthroughModelFilter: 'Filter passthrough accounts by model',
+        passthroughModelFilterDesc:
+          'Use the account model whitelist and mapping source names to select this account. Mapping targets do not rename passthrough requests. An empty list allows all models. Disabled by default.',
         flattenNamespaces: 'Flatten Codex namespace tools (compatibility)',
         flattenNamespacesDesc:
           'Disabled by default: Codex namespace tool declarations are forwarded as-is on /responses, which is what the ChatGPT Codex backend expects. Enable only when this OAuth account is routed to a relay that rejects namespace tools — flattening renames them to namespace__tool, which breaks models that address collaboration tools as functions.<namespace>.<tool>. Compaction requests always flatten regardless of this switch.',
         longContextBilling: 'API long-context pricing',
         longContextBillingDesc:
           'Disabled by default. Enable only when this account\'s upstream charges OpenAI API long-context rates above the model threshold.',
+        ignoreDefaultServiceTierDowngrade: 'Ignore upstream default service tier downgrade',
+        ignoreDefaultServiceTierDowngradeDesc:
+          'Off by default. Only applies to custom URLs. For Codex relays that always return service_tier=default, retain outbound Fast / Ultrafast billing. Explicit flex downgrades and no-promotion rules still apply. Direct OpenAI API requests always honor actual downgrades.',
+        ignoreDefaultServiceTierDowngradeCustomBaseUrlHint:
+          'Custom Base URL detected: if this upstream is backed by a self-hosted or third-party Codex pool, enable this option to prevent Fast / Ultrafast requests from being billed as Standard.',
         responsesWebsocketsV2: 'Responses WebSocket v2',
         responsesWebsocketsV2Desc:
           'Disabled by default. Enable to allow responses_websockets_v2 capability (still gated by global and account-type switches).',
@@ -789,6 +825,10 @@ export default {
         imagesUrlToB64Json: 'Image result URL to base64',
         imagesUrlToB64JsonDesc:
           'Only applies to non-streaming Images responses of OpenAI API Key accounts. When an upstream image item has a url but no b64_json, the gateway downloads the url and fills b64_json with its base64 content (url is kept) for clients built on the official API; the response is returned unchanged if the download fails.',
+        imageSizeTiers: 'Image size tiers',
+        imageSizeTiersDesc:
+          'Limits the image size tiers this account serves, using the billing tiers: longest edge ≤1024 is 1K, ≤2048 is 2K, larger is 4K (2560x1440 is 4K). Requests with an explicit size are only scheduled to accounts allowing that tier; requests without a size or with auto prefer accounts without a tier limit, then accounts allowing 4K, 2K and 1K in that order. Selecting all tiers means no limit. Applies to the Images API and the Responses image generation tool.',
+        imageSizeTiersAtLeastOne: 'Keep at least one tier',
         endpointCapabilities: 'Endpoint capabilities',
         endpointCapabilitiesDesc:
           'Used by account routing. The text endpoint follows the Responses API support setting above and is shown as Responses, Chat Completions, or auto mode; Embeddings independently controls /v1/embeddings.',
@@ -813,6 +853,9 @@ export default {
         codexCLIOnlyAppServer: 'Allow Codex app-server clients',
         codexCLIOnlyAppServerDesc:
           "Effective only when the switch above is on. When enabled, this account also allows third-party clients that embed the Codex engine over the app-server protocol (e.g. Claude Code's codex plugin); they still pass the global engine-fingerprint gate. OR-combined with the global app-server toggle.",
+        codexRequestCompression: 'Compress Codex requests (zstd)',
+        codexRequestCompressionDesc:
+          'Compresses HTTP request bodies sent to the ChatGPT Codex Responses endpoint with zstd, as the official Codex client does when signed in with ChatGPT. Greatly reduces upload traffic for long conversations. WebSocket traffic and /compact are not affected.',
         codexFingerprintMode: 'Codex fingerprint convergence',
         codexFingerprintModeDesc: 'When multiple users share the same OAuth account, converge device/session identifiers to account-level stable values to reduce upstream-visible device and session count. Off by default (client identifiers pass through as-is); opt in explicitly when needed. Some accounts reported quota shrinkage after enabling convergence, so choose based on your own measurements.',
         codexFingerprintOff: 'Off (passthrough, default)',
@@ -836,6 +879,22 @@ export default {
         codexImageToolBadgeEnabled: 'Hosted bridge on',
         codexImageToolBadgeDisabled: 'No hosted injection',
         codexImageToolBadgeBlock: 'Client image tools stripped',
+        codexVideoReadBridge: 'Codex video_read bridge',
+        codexVideoReadBridgeDesc:
+          'Controls in-memory MP4 staging (/v1/files) and server-side video_read bridging on non-streaming /v1/responses requests for direct OpenAI OAuth accounts. Account policy takes precedence over channel and global settings.',
+        codexVideoReadBridgeApiKeyDesc:
+          'Controls /v1/files upload and non-streaming /v1/responses video_read relay for OpenAI API key accounts backed by an upstream OAuth / video_read gateway. Off by default and never enabled implicitly by channel or global settings.',
+        codexVideoReadBridgeInherit: 'Follow channel / global',
+        codexVideoReadBridgeInheritDesc: 'No account override; follows the channel or global bridge setting.',
+        codexVideoReadBridgeEnabled: 'Enable video_read bridge',
+        codexVideoReadBridgeEnabledDesc: 'Explicitly enable /v1/files staging and server-side video_read bridging (also enables its group when global default is off).',
+        codexVideoReadBridgeApiKeyEnabledDesc: 'Explicitly enable /v1/files relay upload and /v1/responses video_read forwarding for this API key account (use only when its upstream supports video_read; also enables its group when global default is off).',
+        codexVideoReadBridgeDisabled: 'Disable video_read bridge',
+        codexVideoReadBridgeDisabledDesc: 'Explicitly exclude this account from video_read bridging even when enabled by channel or global settings.',
+        codexVideoReadBridgeApiKeyDisabledDesc: 'Default off; this API key account will not participate in video_read routing.',
+        codexVideoReadBridgeBadgeInherit: 'Channel / global policy',
+        codexVideoReadBridgeBadgeEnabled: 'Video bridge on',
+        codexVideoReadBridgeBadgeDisabled: 'Video bridge off',
         compactMode: 'Compact mode',
         compactModeDesc:
           'Controls how this account participates in /responses/compact routing. Auto follows probe results, Force On always allows, Force Off always excludes.',
@@ -853,7 +912,7 @@ export default {
         testMode: 'Test mode',
         testModeDefault: 'Default request',
         testModeCompact: 'Compact probe',
-        modelRestrictionDisabledByPassthrough: 'Automatic passthrough is enabled: model whitelist/mapping will not take effect.',
+        modelRestrictionDisabledByPassthrough: 'Automatic passthrough ignores model restrictions by default. Enable "Filter passthrough accounts by model" to use them for account selection only.',
       },
       grok: {
         baseUrlHint: 'Grok OAuth accounts forward to the official xAI API base URL.',
@@ -959,6 +1018,7 @@ export default {
       enterCustomModelName: 'Enter custom model name',
       addModel: 'Add',
       modelExists: 'Model already exists',
+      modelWildcardNotSupported: 'Wildcards are not supported in the model whitelist. Enter an exact model name.',
       modelMappingConflict: 'A mapping already exists for {from} → {to}. Modify or remove it under Model Mapping before adding this whitelist model',
       modelCount: '{count} models',
       poolMode: 'Pool Mode',
@@ -1014,7 +1074,25 @@ export default {
         blockedName: 'This header cannot be overridden (auth and connection-control headers are managed by the system)',
         duplicateName: 'Duplicate header name (matching is case-insensitive)',
         invalidValue: 'Invalid header value (control characters are not allowed; max length 8192)',
-        tooManyEntries: 'Too many header override entries (max 64)'
+        tooManyEntries: 'Too many header override entries (max 64)',
+        invalidVariable: 'Invalid variable: pick one from "Identity variables" below; other variable names are not supported',
+        variableNotAllowed: 'OAuth accounts do not support identity variables. Remove this row or use a fixed value',
+        removeRow: 'Remove this header',
+        previewLabel: 'Sent as',
+        variablesTitle: 'Identity variables',
+        variablesHint: 'Report the gateway user behind each request to the upstream, so a request can be traced back layer by layer. Click a variable while editing a value to insert it at the cursor; otherwise a new row is added.',
+        variablesUnavailable: 'OAuth accounts do not support identity variables: subscription upstreams never receive gateway user identity. Only fixed values can be used here.',
+        variables: {
+          user_id: { label: 'User ID', desc: 'The gateway user who sent the request' },
+          api_key_id: { label: 'API Key ID', desc: 'The key used for this request; tells apart multiple keys of one user' },
+          group_id: { label: 'Group ID', desc: 'The group bound to the key; the header is not sent when no group is bound' },
+          request_id: { label: 'Request ID', desc: 'Same as the "Request ID" in error records, for direct cross-checking; characters other than letters, digits and . _ - become underscores' }
+        },
+        variableNotes: {
+          unresolved: 'When a value is unavailable (connection tests, model sync and other background requests without a user), the whole header is not sent, and a same-named header from the client is not passed through either.',
+          apiKeyOnly: 'Only applies to API key accounts. OAuth accounts never report identity.',
+          websocket: 'In OpenAI WebSocket mode handshake headers are per connection: headers containing the request ID are not sent, and requests with different reported identities never share an upstream connection.'
+        }
       },
       grokModelDiagnostics: {
         title: 'Model catalog diagnostics',
@@ -1164,9 +1242,12 @@ export default {
       autoResetCredit: {
 	    title: 'Automatically use reset credits',
 	    hint: 'Uses the earliest-expiring available credit only when actual usage reaches a threshold. Off by default; the account remains paused if no credit is available or reset fails.',
+	    condition5h: 'Trigger on 5h',
+	    condition7d: 'Trigger on 7d',
+	    conditionRequired: 'Select at least one automatic reset condition.',
 	    threshold5h: '5h auto-reset threshold (%)',
 	    threshold7d: '7d auto-reset threshold (%)',
-	    thresholdHint: 'Each window is evaluated independently. Enter 0.1–100; both default to 100.',
+	    thresholdHint: 'Selected windows are evaluated independently. Enter 0.1–100; both default to 100.',
 	    thresholdInvalid: 'Automatic reset-credit thresholds must be between 0.1% and 100%.'
 	  },
       // Quota control (Anthropic OAuth/SetupToken only)
@@ -1812,6 +1893,8 @@ export default {
         todayRequests: 'Today Requests',
         todayTokens: 'Today Tokens',
         todayCost: 'Today Cost',
+        upstreamErrors: 'Upstream Errors',
+        totalUpstreamErrors: '30-Day Upstream Errors',
         usageTrend: '30-Day Cost & Request Trend',
         noData: 'No usage data available for this account'
       },
@@ -1823,6 +1906,12 @@ export default {
         gemini3Pro: 'G3P',
         gemini3Flash: 'G3F',
         gemini3Image: 'G31FI',
+        antigravityGemini5h: 'G·5h',
+        antigravityGeminiWeekly: 'G·wk',
+        antigravityArgon5h: 'A·5h',
+        antigravityArgonWeekly: 'A·wk',
+        antigravityOther5h: 'C·5h',
+        antigravityOtherWeekly: 'C·wk',
         claude: 'Claude',
         grokRequests: 'Req',
         grokTokens: 'Tok',
@@ -1846,6 +1935,10 @@ export default {
         grokLastHeadersSeen: 'Headers {time}',
         passiveSampled: 'Passive',
         activeQuery: 'Query',
+        quotaRefreshFailedCached: 'Refresh failed. Showing a previous observation; remaining quota is unconfirmed.',
+        quotaRefreshFailedUnknown: 'Refresh failed. Current quota is unknown.',
+        quotaObservedAt: 'Quota observed: ',
+        quotaObservationUnknown: 'Unknown (cached)',
         estimatedTotalCost: 'Est. total ${cost}',
         estimatedTotalCostTooltip: 'Estimated total cost at 100% utilization, based on current window cost and utilization'
       },
@@ -1931,6 +2024,8 @@ export default {
       copyLink: 'Copy Link',
       linkCopied: 'Link Copied',
       needsReauth: 'Re-auth Required',
+      accessTokenExpired: 'Access Token Expired',
+      usageAuthenticationFailed: 'Quota Authentication Failed',
       rateLimited: 'Rate Limited',
       usageError: 'Fetch Error'
     },

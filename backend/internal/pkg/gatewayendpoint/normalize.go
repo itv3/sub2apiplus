@@ -22,6 +22,7 @@ const (
 	VideosEdits          = "/v1/videos/edits"
 	VideosExtensions     = "/v1/videos/extensions"
 	Videos               = "/v1/videos"
+	Files                = "/v1/files"
 	SeedanceTasks        = "/api/v3/contents/generations/tasks"
 	GeminiModels         = "/v1beta/models"
 	// GeminiCachedContents 是 Gemini 显式缓存管理接口（上游 v0.2.17 新增）。
@@ -63,6 +64,8 @@ func NormalizeInboundEndpoint(path string) string {
 		return VideosExtensions
 	case strings.Contains(path, Videos) || strings.Contains(path, "/videos/"):
 		return Videos
+	case isBareOrSubpathOf(path, Files) || isBareOrSubpathOf(path, "/openai/v1/files") || isBareOrSubpathOf(path, "/files"):
+		return Files
 	case strings.Contains(path, ResponsesCompact) || isResponsesCompactAliasPath(path):
 		return ResponsesCompact
 	case strings.Contains(path, ResponsesInputTokens) || isResponsesInputTokensAliasPath(path):

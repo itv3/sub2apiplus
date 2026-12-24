@@ -22,6 +22,9 @@ func TestSaveOllamaCloudUsageSessionWithExpiryWritesManagedKey(t *testing.T) {
 	mock.ExpectExec(`(?s)UPDATE accounts.*- 'ollama_cloud_usage_session_expires_at'\) \|\| \$1::jsonb`).
 		WithArgs(`{"ollama_cloud_usage_auto_refresh":true,"ollama_cloud_usage_session":"cipher:wos-session=new","ollama_cloud_usage_session_expires_at":"2026-12-01T00:30:15Z"}`, "key", sqlmock.AnyArg()).
 		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO scheduler_outbox")).
+		WithArgs(service.SchedulerOutboxEventAccountChanged, account.ID, nil, nil, sqlmock.AnyArg()).
+		WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectCommit()
 	repo := newAccountRepositoryWithSQL(client, nil, nil)
 
@@ -44,6 +47,9 @@ func TestSetOllamaCloudUsageSessionExpiryKeepsOtherManagedState(t *testing.T) {
 	mock.ExpectExec(`(?s)UPDATE accounts`).
 		WithArgs(`{"ollama_cloud_usage_auto_refresh":true,"ollama_cloud_usage_session":"cipher:wos-session=secret","ollama_cloud_usage_session_expires_at":"2027-01-05T00:00:00Z"}`, "key", sqlmock.AnyArg()).
 		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO scheduler_outbox")).
+		WithArgs(service.SchedulerOutboxEventAccountChanged, account.ID, nil, nil, sqlmock.AnyArg()).
+		WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectCommit()
 	repo := newAccountRepositoryWithSQL(client, nil, nil)
 

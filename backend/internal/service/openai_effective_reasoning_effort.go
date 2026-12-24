@@ -3,7 +3,6 @@ package service
 import (
 	"bytes"
 	"encoding/json"
-	"strconv"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
@@ -127,13 +126,13 @@ func effectiveReasoningEffortRaw(body []byte) string {
 // effectiveReasoningEffortRawWithCarry 同 effectiveReasoningEffortRaw，但在 body 自己没有 configuration_update 时先用
 // carried（WS 增量帧沿用的之前帧里的取值，见 openAIWindowEffortCarrier）。carried 为空时与 effectiveReasoningEffortRaw 相同。
 func effectiveReasoningEffortRawWithCarry(body []byte, carried string) string {
+	if carried == "" {
+		return effectiveReasoningEffortRaw(body)
+	}
 	if effort, ok := lastConfigurationUpdateEffort(body); ok {
 		return effort
 	}
-	if carried != "" {
-		return carried
-	}
-	return requestLevelReasoningEffortRaw(body)
+	return carried
 }
 
 // requestedReasoningEffortRawWithCarry 是“客户端请求的 effort”原文的同类版本：
@@ -183,28 +182,6 @@ func (c *openAIWindowEffortCarrier) advance(clientFrame []byte) (carried string)
 	}
 	c.carried = ""
 	return ""
-}
-
-// configurationUpdateEffortPaths 返回 body.input 里每条 configuration_update 项的 effort 路径（"input.<下标>.reasoning.effort"），
-// 供分组 effort 策略逐项改写。只收 effort 是字符串的项；没有这种项时返回 nil。
-func configurationUpdateEffortPaths(body []byte) []string {
-	if len(body) == 0 || !bytes.Contains(body, []byte(openAIConfigurationUpdateItemType)) {
-		return nil
-	}
-	input := gjson.GetBytes(body, "input")
-	if !input.IsArray() {
-		return nil
-	}
-	var paths []string
-	input.ForEach(func(index, item gjson.Result) bool {
-		if item.IsObject() &&
-			strings.TrimSpace(item.Get("type").String()) == openAIConfigurationUpdateItemType &&
-			item.Get("reasoning.effort").Type == gjson.String {
-			paths = append(paths, "input."+strconv.FormatInt(index.Int(), 10)+".reasoning.effort")
-		}
-		return true
-	})
-	return paths
 }
 
 // foldConfigurationUpdateEffortIntoResponsesRequest 把 input 里最后一条 configuration_update 的 effort 折进请求级

@@ -48,6 +48,9 @@ type ProviderProfile struct {
 	// CredentialEndpoints 为 true 表示该供应商的端点完全由账号凭据决定：profile 不带任何
 	// 默认地址，凭据 api_base_urls 里某协议填了非空地址才算支持该协议（自定义多协议平台）。
 	CredentialEndpoints bool
+	// DefaultAPIProtocol 是账号未显式配置 api_protocol 时的上游协议；空值时按模型分流
+	// 的供应商为 adaptive，其余为 chat_completions。
+	DefaultAPIProtocol string
 }
 
 // providerDefaultTestModel 返回账号连接测试未指定模型时的默认模型；非多协议供应商或
@@ -212,6 +215,19 @@ var providerProfiles = map[string]*ProviderProfile{
 			},
 		},
 	},
+	PlatformOllamaCloud: {
+		Platform:    PlatformOllamaCloud,
+		DefaultMode: AccountModeOllamaLegacy,
+		Routing:     ProviderRoutingByInbound,
+		// 三种协议都有原生端点，未显式配置时按入站协议直通。
+		DefaultAPIProtocol: APIProtocolAdaptive,
+		// legacy（5h / 7d 滚动窗口）与 credits（月度美元信用池）共用同一 API Key 与端点，
+		// 区别只在额度语义（见 GetOllamaCloudAccountMode）。
+		Modes: map[string]ProviderEndpoints{
+			AccountModeOllamaLegacy:  ollamaCloudEndpoints,
+			AccountModeOllamaCredits: ollamaCloudEndpoints,
+		},
+	},
 	PlatformCline: {
 		Platform:         PlatformCline,
 		DefaultMode:      AccountModePayG,
@@ -234,6 +250,15 @@ var providerProfiles = map[string]*ProviderProfile{
 		Modes: map[string]ProviderEndpoints{
 			AccountModePayG: {BaseURLs: map[string]string{}},
 		},
+	},
+}
+
+// ollamaCloudEndpoints 是 Ollama Cloud 各额度模式共用的官方端点（Responses 为 non-stateful）。
+var ollamaCloudEndpoints = ProviderEndpoints{
+	BaseURLs: map[string]string{
+		APIProtocolChatCompletions: DefaultOllamaCloudBaseURL,
+		APIProtocolResponses:       DefaultOllamaCloudBaseURL,
+		APIProtocolAnthropic:       DefaultOllamaCloudAnthropicBaseURL,
 	},
 }
 

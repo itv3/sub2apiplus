@@ -87,13 +87,13 @@ func ProvideOfficialEgressGuard(cfg *config.Config) (*officialegress.Guard, erro
 	return officialegress.ConfigureDefaultGuardWithSinkCatalog(guardConfig, sinkCatalog, nil)
 }
 
-// ProvideHTTPUpstream 把 Guard 显式注入共享 HTTPUpstream；保留 NewHTTPUpstream
-// 供现有单元测试和非 Wire 构造使用。
+// ProvideHTTPUpstream 把 Guard 显式注入共享 HTTPUpstream，并叠加排空装饰器；
+// 保留 NewHTTPUpstream 供现有单元测试和非 Wire 构造使用。
 func ProvideHTTPUpstream(
 	cfg *config.Config,
 	guard *officialegress.Guard,
 ) service.HTTPUpstream {
-	return newHTTPUpstream(cfg, guard)
+	return newHTTPUpstreamDrainDecorator(newHTTPUpstream(cfg, guard), cfg)
 }
 
 // instrumentReqClientWithGuard 让包内 before/after wire 测试注入独立 Guard，避免修改

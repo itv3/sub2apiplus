@@ -16,12 +16,15 @@ package service
 //     平台默认映射（Grok、Antigravity、Gemini GoogleOne 的内置映射都不构成声明），
 //     与现有 explicitModelMappingClaims 读取同一字段保持一致；
 //  4. PR 里的 CompositeAccountMeetsClaimTier 与 ctxkey.CompositeRequiredClaimStrength
-//     本地不引入：声明强度只在候选池收集账号时判一次，下游调度器只认候选集合；
+//     仅用于没有明确账号集合的路由；携带账号集合时，下游只认该集合；
 //  5. compositeMappingClaimStrength 去掉对 explicitModelMappingClaims 的快路径
 //     （精确键命中的结果与后面的精确分支相同，保留只会多一份重复逻辑）。
 
 import (
+	"context"
 	"strings"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 )
 
 // CompositeClaimStrength 表达账号对某模型的声明强度。候选池据此分层：
@@ -119,4 +122,27 @@ func compositeClaimTier[T any](items []T, strength func(T) CompositeClaimStrengt
 		return CompositeClaimWildcard, weak
 	}
 	return CompositeClaimNone, nil
+}
+
+// CompositeAccountMeetsClaimTier 是选号期的 composite 归属判定（account_model 否决与
+// 账号池模型门共用）：账号对公开模型的声明强度须达到构成本次归属时采用的层级。存在
+// 强声明平台时只有强声明账号可承接，通配 catch-all 账号不得冒领显式绑定的公开模型；
+// ctx 无层级信息时任意强度均可（等价 CompositeAccountClaimsModel）。
+func CompositeAccountMeetsClaimTier(ctx context.Context, account *Account, model string) bool {
+	if account == nil {
+		return false
+	}
+	if set, ok := compositeCandidateAccountSetFromContext(ctx); ok {
+		_, allowed := set[account.ID]
+		return allowed
+	}
+	strength := CompositeAccountClaimStrength(account, model)
+	if strength == CompositeClaimNone {
+		return false
+	}
+	if ctx == nil {
+		return true
+	}
+	required, ok := ctx.Value(ctxkey.CompositeRequiredClaimStrength).(CompositeClaimStrength)
+	return !ok || strength >= required
 }

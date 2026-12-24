@@ -148,17 +148,15 @@ func buildToolNameRewriteFromBody(body []byte) *ToolNameRewrite {
 	}
 
 	mimicableNames := make([]string, 0)
-	toolsArr := tools.Array()
-	for _, t := range toolsArr {
+	tools.ForEach(func(_, t gjson.Result) bool {
 		if !shouldMimicToolName(t.Get("type").String()) {
-			continue
+			return true
 		}
-		name := t.Get("name").String()
-		if name == "" {
-			continue
+		if name := t.Get("name").String(); name != "" {
+			mimicableNames = append(mimicableNames, name)
 		}
-		mimicableNames = append(mimicableNames, name)
-	}
+		return true
+	})
 
 	dynamic := buildDynamicToolMap(mimicableNames)
 
@@ -379,22 +377,22 @@ func applyToolsLastCacheBreakpoint(body []byte) []byte {
 	if !tools.IsArray() {
 		return body
 	}
-	arr := tools.Array()
-	if len(arr) == 0 {
-		return body
-	}
+	idx := 0
 	lastIdx := -1
-	for idx, tool := range arr {
-		if isDeferredLoadingTool(tool) {
-			continue
+	lastTool := gjson.Result{}
+	tools.ForEach(func(_, tool gjson.Result) bool {
+		if !isDeferredLoadingTool(tool) {
+			lastIdx = idx
+			lastTool = tool
 		}
-		lastIdx = idx
-	}
+		idx++
+		return true
+	})
 	if lastIdx == -1 {
 		return body
 	}
 
-	existingCC := arr[lastIdx].Get("cache_control")
+	existingCC := lastTool.Get("cache_control")
 
 	if existingCC.Exists() && existingCC.Get("ttl").String() != "" {
 		return body
@@ -422,17 +420,26 @@ func isDeferredLoadingTool(tool gjson.Result) bool {
 // stripDeferredToolCacheControl removes the cache marker Anthropic rejects on
 // deferred tools. Only the literal JSON boolean true enables deferred loading.
 func stripDeferredToolCacheControl(body []byte) []byte {
-	tools := gjson.GetBytes(body, "tools")
+	if len(body) == 0 {
+		return body
+	}
+	tools := parseRawJSONView(body).Get("tools")
 	if !tools.IsArray() {
 		return body
 	}
-	for idx, tool := range tools.Array() {
-		if !isDeferredLoadingTool(tool) || !tool.Get("cache_control").Exists() {
-			continue
+	var edits []jsonSpanEdit
+	tools.ForEach(func(_, tool gjson.Result) bool {
+		if tool.IsObject() && isDeferredLoadingTool(tool) && tool.Get("cache_control").Exists() {
+			if cleaned, err := sjson.Delete(tool.Raw, "cache_control"); err == nil && cleaned != tool.Raw {
+				if edit, ok := newJSONSpanEdit(tool, cleaned); ok {
+					edits = append(edits, edit)
+				}
+			}
 		}
-		if next, err := sjson.DeleteBytes(body, fmt.Sprintf("tools.%d.cache_control", idx)); err == nil {
-			body = next
-		}
+		return true
+	})
+	if out, ok := applyJSONSpanEdits(body, edits); ok {
+		return out
 	}
 	return body
 }
@@ -661,4 +668,31 @@ func reverseToolNamesIfPresent(c interface {
 		return chunk
 	}
 	return restoreToolNamesInBytes(chunk, rw)
+}
+
+// reverseToolNamesIfPresentString is the string-typed variant for streaming
+// writers. The common case (no tool names in the chunk) returns the original
+// string without any []byte/string copy.
+func reverseToolNamesIfPresentString(c interface {
+	Get(string) (any, bool)
+}, chunk string) string {
+	rw := toolNameRewriteFromContext(c)
+	if rw == nil && len(staticToolNameRewrites) == 0 {
+		return chunk
+	}
+	if rw != nil {
+		for _, pair := range rw.ReverseOrdered {
+			fake, real := pair[0], pair[1]
+			if fake == "" || fake == real || !strings.Contains(chunk, fake) {
+				continue
+			}
+			chunk = strings.ReplaceAll(chunk, fake, real)
+		}
+	}
+	for prefix, replacement := range staticToolNameRewrites {
+		if strings.Contains(chunk, replacement) {
+			chunk = strings.ReplaceAll(chunk, replacement, prefix)
+		}
+	}
+	return chunk
 }

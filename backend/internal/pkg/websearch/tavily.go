@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 )
@@ -39,7 +38,6 @@ func (t *TavilyProvider) Search(ctx context.Context, req SearchRequest) (*Search
 	}
 
 	payload := tavilyRequest{
-		APIKey:      t.apiKey,
 		Query:       req.Query,
 		MaxResults:  maxResults,
 		SearchDepth: tavilySearchDepthBasic,
@@ -47,33 +45,35 @@ func (t *TavilyProvider) Search(ctx context.Context, req SearchRequest) (*Search
 
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
-		return nil, fmt.Errorf("tavily: encode request: %w", err)
+		return nil, newProviderEncodeError(tavilyProviderName)
 	}
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, tavilySearchEndpoint, bytes.NewReader(bodyBytes))
 	if err != nil {
-		return nil, fmt.Errorf("tavily: build request: %w", err)
+		return nil, newProviderBuildError(tavilyProviderName)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	// Tavily authenticates with a Bearer token; the documented request body has no api_key field.
+	httpReq.Header.Set("Authorization", "Bearer "+t.apiKey)
 
 	resp, err := t.httpClient.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("tavily: request failed: %w", err)
+		return nil, classifyTransportError(tavilyProviderName, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize))
 	if err != nil {
-		return nil, fmt.Errorf("tavily: read body: %w", err)
+		return nil, newProviderReadError(tavilyProviderName, err)
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("tavily: status %d: %s", resp.StatusCode, truncateBody(body))
+		return nil, newProviderHTTPError(tavilyProviderName, resp.StatusCode)
 	}
 
 	var raw tavilyResponse
 	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil, fmt.Errorf("tavily: decode response: %w", err)
+		return nil, newProviderDecodeError(tavilyProviderName)
 	}
 
 	results := make([]SearchResult, 0, len(raw.Results))
@@ -89,7 +89,6 @@ func (t *TavilyProvider) Search(ctx context.Context, req SearchRequest) (*Search
 }
 
 type tavilyRequest struct {
-	APIKey      string `json:"api_key"`
 	Query       string `json:"query"`
 	MaxResults  int    `json:"max_results"`
 	SearchDepth string `json:"search_depth"`

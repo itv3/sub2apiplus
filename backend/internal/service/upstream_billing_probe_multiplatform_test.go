@@ -118,6 +118,42 @@ func TestUpstreamBillingProbeGrokAccountPersistsSnapshot(t *testing.T) {
 	require.Equal(t, UpstreamBillingProbeStatusOK, persisted.Status)
 }
 
+func TestUpstreamBillingGroupPreview(t *testing.T) {
+	for _, tt := range []struct {
+		name, platform, accountType string
+		fields                      string
+		want                        BillingGroupInfo
+	}{
+		{
+			name: "group details", platform: PlatformGemini, accountType: AccountTypeAPIKey,
+			fields: `,"group_name":"标准组","group_description":"支持推理模型"`,
+			want:   BillingGroupInfo{Name: "标准组", Description: "支持推理模型"},
+		},
+		{
+			name: "existing relay account", platform: PlatformAntigravity, accountType: AccountTypeUpstream,
+			fields: `,"group_name":"Relay"`, want: BillingGroupInfo{Name: "Relay"},
+		},
+		{name: "older upstream", platform: PlatformOpenAI, accountType: AccountTypeAPIKey},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			upstream := &httpUpstreamRecorder{resp: &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"object":"sub2api.key_billing","schema_version":1,"billing_scope":"token"` + tt.fields + `}`)),
+			}}
+			// The create form has no persisted account or probe settings.
+			svc := newUpstreamBillingProbeTestService(nil, upstream, nil)
+			account := &Account{Platform: tt.platform, Type: tt.accountType, Credentials: map[string]any{
+				"api_key": "preview-key", "base_url": "https://relay.example/v1",
+			}}
+			got, err := svc.PreviewGroup(context.Background(), account)
+			require.NoError(t, err)
+			require.Equal(t, tt.want, *got)
+			require.Equal(t, "https://relay.example/v1/sub2api/billing?include=group", upstream.lastReq.URL.String())
+			require.Equal(t, "Bearer preview-key", upstream.lastReq.Header.Get("Authorization"))
+		})
+	}
+}
+
 // 非 OpenAI 平台没有自定义 base_url 时，上游是各自官方 API，必无
 // /v1/sub2api/billing：不发请求，直接落 unsupported。
 func TestUpstreamBillingProbeNonOpenAIWithoutBaseURLIsUnsupportedWithoutRequest(t *testing.T) {
@@ -293,4 +329,169 @@ func TestBuildAccountForCreateAcceptsTypeSafeAPIKeyWithProbeEnabled(t *testing.T
 	}, map[string]any{})
 	require.NoError(t, err)
 	require.Equal(t, true, account.Extra[UpstreamBillingProbeEnabledExtraKey])
+}
+
+func TestUpstreamBillingProbeAdaptiveFallbackAndEmptyHostAndPreviewNoWrite(t *testing.T) {
+	t.Run("adaptive账号按api_base_urls[chat_completions]->base_url->按account_mode默认三级回退", func(t *testing.T) {
+		// 1. 缺 api_base_urls[chat_completions] 时回退 credentials.base_url
+		accFallbackBase := &Account{
+			ID:          301,
+			Platform:    PlatformKimi,
+			Type:        AccountTypeAPIKey,
+			Status:      StatusActive,
+			Concurrency: 1,
+			Credentials: map[string]any{
+				"api_key":      "sk-kimi-fallback",
+				"api_protocol": APIProtocolAdaptive,
+				"base_url":     "https://kimi-fallback-relay.example/v1",
+			},
+			Extra: map[string]any{UpstreamBillingProbeEnabledExtraKey: true},
+		}
+		repo := &upstreamBillingProbeAccountRepo{accounts: map[int64]*Account{accFallbackBase.ID: accFallbackBase}}
+		upstream := &httpUpstreamRecorder{resp: &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       upstreamBillingProbeValidBody(),
+		}}
+		svc := newUpstreamBillingProbeTestService(repo, upstream, &upstreamBillingProbeSettingRepo{})
+
+		snapshot, err := svc.ProbeAccount(context.Background(), accFallbackBase.ID)
+		require.NoError(t, err)
+		require.Equal(t, UpstreamBillingProbeStatusOK, snapshot.Status)
+		require.Equal(t, "https://kimi-fallback-relay.example/v1/sub2api/billing", upstream.lastReq.URL.String())
+
+		// 2. api_base_urls 与 base_url 均空时按 account_mode 取官方默认，经官方域拦截零发送
+		accDefaultOfficial := &Account{
+			ID:          302,
+			Platform:    PlatformKimi,
+			Type:        AccountTypeAPIKey,
+			Status:      StatusActive,
+			Concurrency: 1,
+			Credentials: map[string]any{
+				"api_key":      "sk-kimi-default",
+				"api_protocol": APIProtocolAdaptive,
+				"account_mode": "coding",
+			},
+			Extra: map[string]any{UpstreamBillingProbeEnabledExtraKey: true},
+		}
+		repo2 := &upstreamBillingProbeAccountRepo{accounts: map[int64]*Account{accDefaultOfficial.ID: accDefaultOfficial}}
+		upstream2 := &httpUpstreamRecorder{}
+		svc2 := newUpstreamBillingProbeTestService(repo2, upstream2, &upstreamBillingProbeSettingRepo{})
+
+		snapshot2, err := svc2.ProbeAccount(context.Background(), accDefaultOfficial.ID)
+		require.NoError(t, err)
+		require.Equal(t, UpstreamBillingProbeStatusUnsupported, snapshot2.Status)
+		require.Nil(t, upstream2.lastReq, "adaptive 默认官方域须零发送")
+	})
+
+	t.Run("非OpenAI空主机base_url零发送且返回unsupported", func(t *testing.T) {
+		for i, rawBase := range []string{"/v1", "https:///v1", "   "} {
+			acc := &Account{
+				ID:          int64(310 + i),
+				Platform:    PlatformAnthropic,
+				Type:        AccountTypeAPIKey,
+				Status:      StatusActive,
+				Credentials: map[string]any{"api_key": "sk-empty-host", "base_url": rawBase},
+			}
+			repo := &upstreamBillingProbeAccountRepo{accounts: map[int64]*Account{acc.ID: acc}}
+			upstream := &httpUpstreamRecorder{}
+			svc := newUpstreamBillingProbeTestService(repo, upstream, &upstreamBillingProbeSettingRepo{})
+
+			snapshot, err := svc.ProbeAccount(context.Background(), acc.ID)
+			require.NoError(t, err, "base_url=%q", rawBase)
+			require.Equal(t, UpstreamBillingProbeStatusUnsupported, snapshot.Status, "base_url=%q", rawBase)
+			require.Nil(t, upstream.lastReq, "空主机不得发请求 base_url=%q", rawBase)
+		}
+	})
+
+	t.Run("非OpenAI新增官方域commandcode.ai与cline.bot及其子域零发送", func(t *testing.T) {
+		for i, rawBase := range []string{
+			"https://api.commandcode.ai/v1",
+			"https://sub.commandcode.ai/v1",
+			"https://api.cline.bot/v1",
+			"https://edge.cline.bot/v1",
+		} {
+			acc := &Account{
+				ID:          int64(320 + i),
+				Platform:    PlatformAnthropic,
+				Type:        AccountTypeAPIKey,
+				Status:      StatusActive,
+				Credentials: map[string]any{"api_key": "sk-official", "base_url": rawBase},
+			}
+			repo := &upstreamBillingProbeAccountRepo{accounts: map[int64]*Account{acc.ID: acc}}
+			upstream := &httpUpstreamRecorder{}
+			svc := newUpstreamBillingProbeTestService(repo, upstream, &upstreamBillingProbeSettingRepo{})
+
+			snapshot, err := svc.ProbeAccount(context.Background(), acc.ID)
+			require.NoError(t, err, "base_url=%q", rawBase)
+			require.Equal(t, UpstreamBillingProbeStatusUnsupported, snapshot.Status, "base_url=%q", rawBase)
+			require.Nil(t, upstream.lastReq, "官方域及子域须零发送 base_url=%q", rawBase)
+		}
+	})
+
+	t.Run("PreviewGroup不写库且不改动账号快照与倍率", func(t *testing.T) {
+		initialRate := 0.75
+		acc := &Account{
+			ID:             330,
+			Platform:       PlatformGemini,
+			Type:           AccountTypeAPIKey,
+			Status:         StatusActive,
+			RateMultiplier: &initialRate,
+			Credentials:    map[string]any{"api_key": "sk-preview", "base_url": "https://relay.example/v1"},
+			Extra:          map[string]any{},
+		}
+		repo := &upstreamBillingProbeAccountRepo{accounts: map[int64]*Account{acc.ID: acc}}
+		upstream := &httpUpstreamRecorder{resp: &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body: io.NopCloser(strings.NewReader(
+				`{"object":"sub2api.key_billing","schema_version":1,"billing_scope":"token","resolved_rate_multiplier":0.2,"group_name":"预览组","group_description":"仅展示"}`,
+			)),
+		}}
+		svc := newUpstreamBillingProbeTestService(repo, upstream, &upstreamBillingProbeSettingRepo{})
+
+		info, err := svc.PreviewGroup(context.Background(), acc)
+		require.NoError(t, err)
+		require.Equal(t, BillingGroupInfo{Name: "预览组", Description: "仅展示"}, *info)
+		require.NotContains(t, repo.accounts[acc.ID].Extra, UpstreamBillingProbeExtraKey, "PreviewGroup 严禁写入探测快照")
+		require.Equal(t, initialRate, *repo.accounts[acc.ID].RateMultiplier, "PreviewGroup 严禁修改账号倍率")
+	})
+
+	t.Run("不支持404状态在身份核对通过后保留旧数据且不改倍率", func(t *testing.T) {
+		initialRate := 0.65
+		prevAt := time.Date(2026, time.July, 12, 10, 0, 0, 0, time.UTC)
+		previous := &UpstreamBillingProbeSnapshot{
+			Status:     UpstreamBillingProbeStatusOK,
+			Data:       map[string]any{"effective_rate_multiplier": 0.65},
+			ReceivedAt: &prevAt,
+		}
+		acc := &Account{
+			ID:             331,
+			Platform:       PlatformOpenAI,
+			Type:           AccountTypeAPIKey,
+			Status:         StatusActive,
+			Concurrency:    1,
+			RateMultiplier: &initialRate,
+			Credentials:    map[string]any{"api_key": "sk-404", "base_url": "https://relay.example/v1"},
+			Extra: map[string]any{
+				UpstreamBillingProbeEnabledExtraKey:    true,
+				UpstreamBillingRateSyncEnabledExtraKey: true,
+				UpstreamBillingProbeExtraKey:           previous,
+			},
+		}
+		repo := &upstreamBillingProbeAccountRepo{accounts: map[int64]*Account{acc.ID: acc}}
+		upstream := &httpUpstreamRecorder{resp: &http.Response{
+			StatusCode: http.StatusNotFound,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"error":"not found"}`)),
+		}}
+		svc := newUpstreamBillingProbeTestService(repo, upstream, &upstreamBillingProbeSettingRepo{})
+
+		snapshot, err := svc.ProbeAccount(context.Background(), acc.ID)
+		require.NoError(t, err)
+		require.Equal(t, UpstreamBillingProbeStatusUnsupported, snapshot.Status)
+		require.Equal(t, previous.Data, snapshot.Data)
+		require.Equal(t, previous.ReceivedAt, snapshot.ReceivedAt)
+		require.Equal(t, initialRate, *repo.accounts[acc.ID].RateMultiplier)
+	})
 }

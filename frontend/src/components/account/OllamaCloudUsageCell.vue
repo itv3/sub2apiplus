@@ -5,7 +5,7 @@
     data-testid="ollama-cloud-usage-cell"
   >
     <!-- 套餐小标签与余额：新版页面（免费 / Pro）与旧版页面都可能带这两项 -->
-    <div v-if="plan || balance" class="flex flex-wrap items-center gap-1.5">
+    <div v-if="plan || (balance && !isCredits)" class="flex flex-wrap items-center gap-1.5">
       <span
         v-if="plan"
         class="inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium leading-4"
@@ -15,7 +15,7 @@
         {{ plan }}
       </span>
       <span
-        v-if="balance"
+        v-if="balance && !isCredits"
         class="text-[10px] font-medium leading-4 text-gray-700 dark:text-gray-200"
         :title="t('admin.accounts.ollamaCloud.balance')"
         data-testid="ollama-cloud-balance"
@@ -24,7 +24,7 @@
       </span>
     </div>
     <UsageProgressBar
-      v-if="snapshot?.data?.free_usage"
+      v-if="!isCredits && snapshot?.data?.free_usage"
       :label="t('admin.accounts.ollamaCloud.freeUsageShort')"
       :utilization="snapshot.data.free_usage.used_percent"
       :resets-at="snapshot.data.free_usage.reset_at"
@@ -35,7 +35,7 @@
     <!-- 月度额度：与 5h/7d 同一进度条组件；英文标签 Monthly 较长，用 auto 宽度避免被固定宽度裁切。
          悬停显示已用金额与额度重置时间 -->
     <UsageProgressBar
-      v-if="snapshot?.data?.monthly"
+      v-if="!isCredits && snapshot?.data?.monthly"
       :label="t('admin.accounts.ollamaCloud.monthlyShort')"
       label-width="auto"
       :utilization="snapshot.data.monthly.used_percent"
@@ -44,21 +44,36 @@
       color="purple"
       data-testid="ollama-cloud-monthly"
     />
+    <!-- legacy 模式：官方 5h / 7d 滚动窗口。credits 账号的官方 settings 页也会
+         夹带窗口数据，但与月度信用池语义不符，按 mode 不渲染以免误导运营。 -->
+    <template v-if="!isCredits">
+      <UsageProgressBar
+        v-if="snapshot?.data?.five_hour"
+        label="5h"
+        :utilization="snapshot.data.five_hour.used_percent"
+        :resets-at="snapshot.data.five_hour.reset_at"
+        :title="windowTitle(t('admin.accounts.ollamaCloud.fiveHour'), snapshot.data.five_hour)"
+        color="indigo"
+        data-testid="ollama-cloud-five-hour"
+      />
+      <UsageProgressBar
+        v-if="snapshot?.data?.seven_day"
+        label="7d"
+        :utilization="snapshot.data.seven_day.used_percent"
+        :resets-at="snapshot.data.seven_day.reset_at"
+        :title="windowTitle(t('admin.accounts.ollamaCloud.sevenDay'), snapshot.data.seven_day)"
+        color="emerald"
+        data-testid="ollama-cloud-seven-day"
+      />
+    </template>
+    <!-- credits 模式：月度信用池已用进度（(pool-balance)/pool，clamp 0-100）。
+         monthly_credit_usd 未录入或余额解析失败时不渲染，只显示原始余额文本。 -->
     <UsageProgressBar
-      v-if="snapshot?.data?.five_hour"
-      label="5h"
-      :utilization="snapshot.data.five_hour.used_percent"
-      :resets-at="snapshot.data.five_hour.reset_at"
-      color="indigo"
-      data-testid="ollama-cloud-five-hour"
-    />
-    <UsageProgressBar
-      v-if="snapshot?.data?.seven_day"
-      label="7d"
-      :utilization="snapshot.data.seven_day.used_percent"
-      :resets-at="snapshot.data.seven_day.reset_at"
-      color="emerald"
-      data-testid="ollama-cloud-seven-day"
+      v-if="creditsPoolUtilization !== null"
+      :label="t('admin.accounts.ollamaCloud.monthlyPoolShort')"
+      :utilization="creditsPoolUtilization"
+      color="amber"
+      data-testid="ollama-cloud-monthly-pool"
     />
     <!-- Cookie 状态：会话失效红字「Cookie 已过期」，否则显示管理员填写的到期日期（过期红、3 天内黄、其余灰） -->
     <div
@@ -69,6 +84,21 @@
       data-testid="ollama-cloud-cookie-status"
     >
       {{ cookieNotice.text }}
+    </div>
+    <div
+      v-if="isCredits && balanceText"
+      class="truncate text-[10px] text-gray-500 dark:text-gray-400"
+      data-testid="ollama-cloud-balance"
+    >
+      {{ balanceLabel }}
+    </div>
+    <!-- credits 模式标注快照新鲜度（余额是采样值，不是实时值）。 -->
+    <div
+      v-if="isCredits && snapshotTimeLabel"
+      class="truncate text-[10px] text-gray-400 dark:text-dark-500"
+      data-testid="ollama-cloud-snapshot-time"
+    >
+      {{ snapshotTimeLabel }}
     </div>
     <div v-if="state.configured" class="flex items-center pt-0.5">
       <button
@@ -96,6 +126,13 @@
       </button>
     </div>
   </div>
+  <!-- 不合格：展示后端原因码的可解释提示，而不是空白占位。 -->
+  <span
+    v-else-if="eligibleReasonLabel"
+    class="inline-block max-w-full truncate text-[10px] text-amber-600 dark:text-amber-400"
+    :title="eligibleReasonLabel"
+    data-testid="ollama-cloud-usage-ineligible"
+  >{{ eligibleReasonLabel }}</span>
   <span v-else class="text-sm text-gray-400 dark:text-dark-500">-</span>
 </template>
 
@@ -155,6 +192,57 @@ const cookieNoticeClass = computed(() => {
     case 'soon': return 'text-amber-600 dark:text-amber-400'
     default: return 'text-gray-500 dark:text-gray-400'
   }
+})
+
+const isCredits = computed(() => state.value?.mode === 'ollama_credits')
+
+// balance 是官方文本（如 "$12.00"），派生池进度需要数值：剥掉货币符号与
+// 千分位后 parseFloat；解析不了返回 null（回落为只显示原始文本）。
+const balanceNumber = computed<number | null>(() => {
+  const raw = snapshot.value?.data?.balance
+  if (!raw) return null
+  let s = raw.trim()
+  let sign = 1
+  if (s.startsWith('-')) {
+    sign = -1
+    s = s.slice(1).trim()
+  } else if (s.startsWith('+')) {
+    s = s.slice(1).trim()
+  }
+  s = s.replace(/^USD\s*/i, '').replace(/^\$\s*/, '').replace(/,/g, '').trim()
+  if (!/^\d+(?:\.\d+)?$/.test(s)) return null
+  const parsed = sign * Number.parseFloat(s)
+  return Number.isFinite(parsed) ? parsed : null
+})
+
+// credits 模式的月度信用池已用百分比：(pool - balance) / pool，clamp 0-100。
+const creditsPoolUtilization = computed<number | null>(() => {
+  const pool = state.value?.monthly_credit_usd
+  if (!isCredits.value || typeof pool !== 'number' || !Number.isFinite(pool) || pool <= 0 || balanceNumber.value === null) {
+    return null
+  }
+  const used = ((pool - balanceNumber.value) / pool) * 100
+  return Math.min(Math.max(used, 0), 100)
+})
+
+const balanceText = computed(() => snapshot.value?.data?.balance ?? '')
+const balanceLabel = computed(() => {
+  const prefix = `${t('admin.accounts.ollamaCloud.balance')}: ${balanceText.value}`
+  const pool = state.value?.monthly_credit_usd
+  return isCredits.value && pool && pool > 0 ? `${prefix} / $${pool}` : prefix
+})
+
+const eligibleReasonLabel = computed(() => {
+  const reason = state.value?.eligible_reason
+  return reason ? t(`admin.accounts.ollamaCloud.eligibleReason.${reason}`) : ''
+})
+
+const snapshotTimeLabel = computed(() => {
+  const raw = snapshot.value?.fetched_at
+  if (!raw) return ''
+  const date = new Date(raw)
+  const formatted = Number.isNaN(date.getTime()) ? raw : date.toLocaleString()
+  return `${t('admin.accounts.ollamaCloud.updatedAt')}: ${formatted}`
 })
 
 watch(() => props.account.ollama_cloud_usage, (next) => {

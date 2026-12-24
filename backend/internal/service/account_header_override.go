@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"net/http"
 	"strings"
 
@@ -149,32 +150,15 @@ func (a *Account) GetHeaderOverrides() map[string]string {
 
 	credentialsPtr := mapPtr(a.Credentials)
 	rawPtr := mapPtr(rawMapping)
-	rawLen := len(rawMapping)
-	rawSig := uint64(0)
-	rawSigReady := false
-
-	if a.headerOverrideCacheReady &&
-		a.headerOverrideCacheCredentialsPtr == credentialsPtr &&
-		a.headerOverrideCacheRawPtr == rawPtr &&
-		a.headerOverrideCacheRawLen == rawLen {
-		rawSig = modelMappingSignature(rawMapping)
-		rawSigReady = true
-		if a.headerOverrideCacheRawSig == rawSig {
-			return a.headerOverrideCache
-		}
+	sig := modelMappingSignature(rawMapping)
+	mu := mappingLock(credentialsPtr)
+	mu.Lock()
+	defer mu.Unlock()
+	if c := a.headerOverrideCache; c != nil && c.credentials == credentialsPtr && c.raw == rawPtr && c.length == len(rawMapping) && c.signature == sig {
+		return c.values
 	}
-
 	overrides := resolveHeaderOverrides(stringMappingFromRaw(rawMapping))
-	if !rawSigReady {
-		rawSig = modelMappingSignature(rawMapping)
-	}
-
-	a.headerOverrideCache = overrides
-	a.headerOverrideCacheReady = true
-	a.headerOverrideCacheCredentialsPtr = credentialsPtr
-	a.headerOverrideCacheRawPtr = rawPtr
-	a.headerOverrideCacheRawLen = rawLen
-	a.headerOverrideCacheRawSig = rawSig
+	a.headerOverrideCache = &accountMappingSnapshot{credentials: credentialsPtr, raw: rawPtr, length: len(rawMapping), signature: sig, values: overrides}
 	return overrides
 }
 
@@ -200,9 +184,13 @@ func resolveHeaderOverrides(raw map[string]string) map[string]string {
 
 // HeaderOverrideValue 返回指定 header（小写名）的生效覆写值。
 // 供转发链路在 header 写入前感知覆写结果（如 anthropic-beta 需要参与 body 净化）。
+// 含变量的覆写值在此视为未覆写：它的最终值逐请求变化，不能当静态值参与 body 净化。
 func (a *Account) HeaderOverrideValue(lowerName string) (string, bool) {
 	value, ok := a.GetHeaderOverrides()[lowerName]
-	return value, ok
+	if !ok || headerOverrideHasVariable(value) {
+		return "", false
+	}
+	return value, true
 }
 
 // ApplyHeaderOverrides 将账号配置的请求头覆写应用到出站请求头。
@@ -210,14 +198,24 @@ func (a *Account) HeaderOverrideValue(lowerName string) (string, bool) {
 // 可能存在非 canonical key），再按已知 wire casing 写入，避免产生重复头。
 // 账号未启用或不符合条件时为 no-op，可安全地在 OAuth/api_key 共用的构建器中调用。
 func (a *Account) ApplyHeaderOverrides(h http.Header) {
-	a.applyHeaderOverrides(h, nil)
+	a.applyHeaderOverrides(context.Background(), h, nil)
+}
+
+// ApplyHeaderOverridesWithContext 在有可信请求上下文时展开变量；无可信取值时该目标头不发送。
+func (a *Account) ApplyHeaderOverridesWithContext(ctx context.Context, h http.Header) {
+	a.applyHeaderOverrides(ctx, h, nil)
 }
 
 func (a *Account) ApplyHeaderOverridesForAPIKeyMimic(h http.Header) {
-	a.applyHeaderOverrides(h, apiKeyMimicHeaderOverrideProtectedNames)
+	a.applyHeaderOverrides(context.Background(), h, apiKeyMimicHeaderOverrideProtectedNames)
 }
 
-func (a *Account) applyHeaderOverrides(h http.Header, protectedNames map[string]struct{}) {
+// ApplyHeaderOverridesForAPIKeyMimicWithContext 在保护官方伪装身份头的前提下，按可信请求上下文展开变量。
+func (a *Account) ApplyHeaderOverridesForAPIKeyMimicWithContext(ctx context.Context, h http.Header) {
+	a.applyHeaderOverrides(ctx, h, apiKeyMimicHeaderOverrideProtectedNames)
+}
+
+func (a *Account) applyHeaderOverrides(ctx context.Context, h http.Header, protectedNames map[string]struct{}) {
 	if h == nil {
 		return
 	}
@@ -236,6 +234,17 @@ func (a *Account) applyHeaderOverrides(h http.Header, protectedNames map[string]
 			if strings.EqualFold(existing, name) {
 				delete(h, existing)
 			}
+		}
+		if headerOverrideHasVariable(value) {
+			if !a.supportsHeaderOverrideVariables() {
+				continue
+			}
+			expanded, loggable, ok := expandHeaderOverrideTemplate(ctx, value)
+			if !ok {
+				continue
+			}
+			value = expanded
+			headerOverrideScopeFromContext(ctx).record(a.ID, name, loggable)
 		}
 		h[resolveWireCasing(name)] = []string{value}
 	}
@@ -291,6 +300,11 @@ func NormalizeHeaderOverrideCredentials(credentials map[string]any) error {
 		}
 		if lowerName == "" {
 			continue // 丢弃完全为空的占位行
+		}
+		// 变量语法只在保存路径校验：应用路径必须保留模板不合法的存量条目，
+		// 由 ApplyHeaderOverrides 按"解析失败"处理（删除同名头且不发送）。
+		if err := validateHeaderOverrideTemplate(lowerName, value); err != nil {
+			return err
 		}
 		if _, dup := normalized[lowerName]; dup {
 			return infraerrors.Newf(http.StatusBadRequest, "INVALID_HEADER_OVERRIDE",

@@ -46,8 +46,38 @@ func TestStreamingBodyZstdPreservesBytesAndFrameContract(t *testing.T) {
 				t.Fatal(err)
 			}
 			if len(input) == 0 {
-				if len(wire) != 0 || !bytes.Equal(wire, legacy) {
-					t.Fatal("空正文必须保持旧编码器的空输出")
+				if len(legacy) == 0 {
+					if len(wire) != 0 || !bytes.Equal(wire, legacy) {
+						t.Fatal("空正文必须保持旧编码器的空输出")
+					}
+					return
+				}
+				// klauspost/compress v1.20+ 默认启用 WithZeroFrames(true)，空输入也会输出合法单帧：
+				// EncodeAll 输出最小单段空帧，流式编码器输出带 CRC 的单帧空流。
+				// 这里分别验证双方均可无损还原为空字节、满足单帧边界与 512KiB 窗口上限，且损坏 CRC 必须被拒绝。
+				decodedLegacy, err := decoder.DecodeAll(legacy, nil)
+				if err != nil || len(decodedLegacy) != 0 {
+					t.Fatalf("旧编码器空正文帧解压后非空：%v len=%d", err, len(decodedLegacy))
+				}
+				decodedWire, err := decoder.DecodeAll(wire, nil)
+				if err != nil || len(decodedWire) != 0 {
+					t.Fatalf("流式编码器空正文帧解压后非空：%v len=%d", err, len(decodedWire))
+				}
+				previous := requireSingleStreamingZstdFrame(t, legacy)
+				current := requireSingleStreamingZstdFrame(t, wire)
+				if previous.FrameContentSize != 0 || current.FrameContentSize != 0 ||
+					current.DictionaryID != previous.DictionaryID {
+					t.Fatalf("空正文帧长度或字典契约不符：previous=%+v current=%+v", previous, current)
+				}
+				if current.WindowSize > 512<<10 {
+					t.Fatalf("空正文流式帧窗口超出 512KiB 上限：window=%d", current.WindowSize)
+				}
+				if !current.HasCheckSum {
+					t.Fatalf("空正文流式帧缺少 CRC 校验和：current=%+v", current)
+				}
+				wire[len(wire)-1] ^= 1
+				if _, err := decoder.DecodeAll(wire, nil); err == nil {
+					t.Fatal("空正文流式帧损坏的校验和未被拒绝")
 				}
 				return
 			}

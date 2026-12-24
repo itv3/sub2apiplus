@@ -47,7 +47,7 @@ API Key 官方客户端兼容不属于本节范围，见 §1.3。
 
 ### 1.2 多协议平台与账号级跨平台调度
 
-本节说明两项配套能力：「自定义多协议」平台（`custom`），用来接 Ollama Cloud 这类没有独立平台、同时提供多种协议端点的站点；Composite 分组的账号级跨平台候选池，让声明同一个模型的多个账号不再因分属不同平台而判为歧义，而是先选「客户端协议零转换直通」的账号，再比账号优先级。比较对象是账号自己的优先级，不是平台的优先级；优先级配在账号上。
+本节说明两项配套能力：「自定义多协议」平台（`custom`），用来接未单独登记、同时提供多种协议端点的站点；现有 `custom` Ollama Cloud 账号仍兼容，也可以使用独立的 `ollama_cloud` 平台；Composite 分组的账号级跨平台候选池，让声明同一个模型的多个账号不再因分属不同平台而判为歧义，而是先选「客户端协议零转换直通」的账号，再比账号优先级。比较对象是账号自己的优先级，不是平台的优先级；优先级配在账号上。
 
 例如 Composite 分组里有 DeepSeek 官方、commandcode.ai 和 Ollama Cloud 三个账号，都声明 `deepseek-flash`：客户端无论用 Chat Completions、Responses 还是 Anthropic 格式请求，系统先在能零转换直通的账号里按优先级挑一个，用对应协议的原生端点发出去；没有零转换账号时，才按优先级挑一个账号做协议转换。
 
@@ -64,7 +64,7 @@ API Key 官方客户端兼容不属于本节范围，见 §1.3。
 
 3. **认证头**：Chat Completions 与 Responses 端点一律 `Authorization: Bearer`。Anthropic 端点可选 `x-api-key` 或 Bearer（账号 Extra 里的 Anthropic 认证头选项）；出站地址是 Ollama Cloud 主机时，不管选哪项都强制 Bearer。
 4. **后端统一校验**：创建（含复制）、单个更新、批量更新和导入四条管理路径都按「账号合并后的完整凭据」校验，不只看本次提交的增量：类型必须是 API Key，`api_protocol` 必须是 `adaptive`，缺 Chat Completions 地址返回 400（业务码 `CUSTOM_PLATFORM_CHAT_COMPLETIONS_URL_REQUIRED`）。校验通过后把 `base_url` 归一为 Chat Completions 地址，两个字段始终一致，避免缺地址时回退到 OpenAI 官方地址把请求发错上游。批量更新混合平台时，只有 `custom` 账号被校验和归一，其它平台账号不受影响；批量更新里 `base_url` 归一后确实变化的账号，旧的上游计费探测快照随之清空。
-5. **Ollama Cloud 能力继承**：Ollama 的能力按实际出站地址识别，与账号所在平台无关，`custom` 账号自动继承。用量窗口的平台白名单已加入 `custom`（后端 `isOllamaCloudUsagePlatform` 与仓储 SQL 白名单两处同步）；Chat Completions 推理字段归一化与输出 token 上限夹紧按实际出站地址判定。
+5. **Ollama Cloud 能力继承**：Ollama 的能力按实际出站地址识别，与账号所在平台无关，`custom` 账号自动继承。用量窗口的平台白名单已加入 `custom`（仓储 SQL 白名单由后端 `OllamaCloudUsagePlatforms` 派生）；Chat Completions 推理字段归一化与输出 token 上限夹紧按实际出站地址判定。
 6. **Responses 一律无状态**：`custom` 的原生 Responses 出站强制 `store=false`，并删除 `previous_response_id` 与 `conversation`，客户端必须自带完整上下文（原因见 §1.2.5）。
 7. **Ollama Cloud 用量页适配新版设置页**：用量同步（管理员在账号里填写浏览器 Cookie，网关仍只读取固定的 Ollama 官方设置页，不访问其它地址）已适配 Ollama 新版设置页，旧版 5 小时、7 天窗口的页面仍然兼容。新版页面解析并显示：
    - 套餐徽章（Free、Pro、Max 等，原文显示）；账号邮箱显示在账号名称下方（Ollama 账号没有 OAuth 邮箱，取设置页里的登录邮箱）。
@@ -479,6 +479,10 @@ ChatGPT Live 实时会话由 `/v1/live` 与 Codex `/backend-api/codex/realtime/c
 
 OpenAI WS 账号使用 `http_bridge` 模式前，必须先开启 WS v2 模式路由：在配置文件设置 `gateway.openai_ws.mode_router_v2_enabled: true`，或设置环境变量 `GATEWAY_OPENAI_WS_MODE_ROUTER_V2_ENABLED=true`。WS 连接使用 Redis 60 秒租约并每 20 秒续租；若连续一个完整租期无法确认租约，实例会主动关闭本地连接，避免多实例同时持有同一会话。
 
+OpenAI 图片生成和编辑的 `output_format`、`output_compression` 是否生效取决于上游。即使收到 HTTP 200，返回格式也可能与请求不同；保存图片前应同时核对返回值和实际内容，按实际格式设置扩展名与 MIME 类型。成功请求可能已计费，不要仅因格式不同自动重试。长时间的生成／编辑可按[异步图片任务说明](docs/ASYNC_IMAGE_TASKS.md)提交和查询。
+
+`typesafe` 与 `ollama_cloud` 平台的 API Key 账号可使用原生非流式 `POST /v1/systemone`。Ollama Cloud 账号通过 `model_mapping` 或 `extra.allowed_models` 声明模型；模型必须有默认、分组或渠道定价，否则接口在访问上游前拒绝。该接口不接收 Chat Completions、Responses 或 Messages 请求。
+
 ## 4. 维护参考
 
 ### 4.1 Plus 差异文件清单
@@ -548,7 +552,7 @@ git diff --stat "$BASE..HEAD"
 - **协议支持判定**：账号层 `providerSupportsProtocol` 对 `CredentialEndpoints` 的 profile 改看凭据 `api_base_urls`；`resolveUpstreamProtocol` 的自适应分支保持不改。上游改动这两处，或新增只看 profile 默认地址的协议判定时，核对 `custom` 是否仍按凭据判定。
 - **模型列表聚合**：`accountSupportsCompositeModelListProtocol` 的 `default` 分支回落 `customPlatformSupportsModelListProtocol`；上游把该函数改为按平台硬编码时，不能让 `custom` 账号的模型从 Composite 模型列表消失。
 - **管理路径校验**：创建（含复制与导入）、单个更新、批量更新三条写入路径都要经过 `NormalizeCustomPlatformCredentials` 或 `planCustomBulkBaseURLs`，按合并后的完整凭据校验并归一 `base_url`；上游新增账号写入入口（新的批量、克隆、导入）时同步接入，否则缺 Chat Completions 地址的 `custom` 账号会回退到 OpenAI 官方地址。
-- **Ollama 白名单与钩子**：`isOllamaCloudUsagePlatform` 与仓储 SQL 白名单 `ollamaCloudUsagePlatformsSQL` 两处必须同步包含 `custom`；Chat Completions 推理字段归一化与 token 上限夹紧按实际出站地址判定，上游改回按平台判定时需复核。
+- **Ollama 白名单与钩子**：`OllamaCloudUsagePlatforms` 必须同时包含 `custom` 和 `ollama_cloud`；仓储 SQL 白名单 `ollamaCloudUsagePlatformsSQL` 从该列表派生；Chat Completions 推理字段归一化与 token 上限夹紧按实际出站地址判定，上游改回按平台判定时需复核。
 - **无状态归一化**：`normalizeDeepSeekResponsesRequestBody` 对 `custom` 与国产原生 Responses 强制 `store=false`，删除 `previous_response_id` 与 `conversation`；该文件在冻结承接台账内，改动需补承接收据。
 - **复刻与薄适配**：候选池的 Messages 入口粘性哈希复刻了处理器 `resolveOpenAIMessagesMetadataSession` 的规则，处理器调整时同步 `openAIFamilySessionHash`；资格过滤薄适配直接调用 `openAICompatibleAccountEligibilityFailureReason`、`isAccountSchedulableForSelection` 等现有函数，上游改签名或新增资格项时核对 `composite_candidate_pool_eligibility.go`。
 - **上游迁移评估**：上游合入 PR #7114 时，先核对声明强度、候选集合、粘性与续链、失败和配额边界，通过 §1.2 所述行为的回归测试后，再逐步替换本地候选池与挂钩；`custom` 平台、零转换策略及仍需适配的本地规则独立保留。上游合入 issue #8043 一类的平台级方案时，保留本地账号级候选池，评估组合方式与兼容性。上游尚未合入时，每次合并复核以上各项并运行相关语义测试。`composite_account_claims.go` 头部注释记录了来源提交与本地差异，需保留版权与 LGPL-3.0 许可信息。

@@ -139,6 +139,7 @@ type CreateAccountRequest struct {
 	ExpiresAt               *int64         `json:"expires_at"`
 	AutoPauseOnExpired      *bool          `json:"auto_pause_on_expired"`
 	ProbeEnabled            *bool          `json:"upstream_billing_probe_enabled"`
+	GroupSyncEnabled        *bool          `json:"upstream_billing_group_sync_enabled"`
 	ConfirmMixedChannelRisk *bool          `json:"confirm_mixed_channel_risk"` // 用户确认混合渠道风险
 }
 
@@ -160,6 +161,7 @@ type UpdateAccountRequest struct {
 	ExpiresAt               *int64         `json:"expires_at"`
 	AutoPauseOnExpired      *bool          `json:"auto_pause_on_expired"`
 	ProbeEnabled            *bool          `json:"upstream_billing_probe_enabled"`
+	GroupSyncEnabled        *bool          `json:"upstream_billing_group_sync_enabled"`
 	RateSyncEnabled         *bool          `json:"upstream_billing_rate_sync_enabled"`
 	ConfirmMixedChannelRisk *bool          `json:"confirm_mixed_channel_risk"` // 用户确认混合渠道风险
 }
@@ -1035,6 +1037,10 @@ func (h *AccountHandler) Create(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
+	if err := service.ValidateOpenAIIgnoreDefaultServiceTierDowngradeExtra(req.Platform, req.Extra); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
 	if req.RateMultiplier != nil && *req.RateMultiplier < 0 {
 		response.BadRequest(c, "rate_multiplier must be >= 0")
 		return
@@ -1070,6 +1076,7 @@ func (h *AccountHandler) Create(c *gin.Context) {
 			ExpiresAt:             req.ExpiresAt,
 			AutoPauseOnExpired:    req.AutoPauseOnExpired,
 			ProbeEnabled:          req.ProbeEnabled,
+			GroupSyncEnabled:      req.GroupSyncEnabled,
 			SkipMixedChannelCheck: skipCheck,
 		})
 		if execErr != nil {
@@ -1198,6 +1205,7 @@ func (h *AccountHandler) Update(c *gin.Context) {
 		ExpiresAt:             req.ExpiresAt,
 		AutoPauseOnExpired:    req.AutoPauseOnExpired,
 		ProbeEnabled:          req.ProbeEnabled,
+		GroupSyncEnabled:      req.GroupSyncEnabled,
 		RateSyncEnabled:       req.RateSyncEnabled,
 		SkipMixedChannelCheck: skipCheck,
 	})
@@ -1269,7 +1277,8 @@ func (h *AccountHandler) UpdateExtra(c *gin.Context) {
 
 // scheduleOpenAIResponsesProbe 异步触发 OpenAI APIKey 账号的 Responses API 能力探测。
 //
-// 仅对 platform=openai && type=apikey 账号生效；其他账号无操作。
+// 仅对 platform=openai / 国产供应商 / ollama_cloud && type=apikey 账号生效；其他账号
+// 无操作（国产与 ollama_cloud 在探针内按协议直接落标，不发网络请求）。
 // 探测本身在 goroutine 中执行（会发一次 HTTP 请求到上游），不会阻塞
 // 当前请求。探测错误仅记录日志，不向上下文传播：探测失败时标记保持缺失，
 // 网关会按"现状即证据"默认走 Responses。
@@ -1763,6 +1772,10 @@ func (h *AccountHandler) ApplyOAuthCredentials(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
+	if err := service.ValidateOpenAIIgnoreDefaultServiceTierDowngradeAccountExtra(existing.Platform, existing.Type, req.Extra); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
 	if err := service.ValidateUpstreamRequestIDHeaderExtra(req.Extra); err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -1861,7 +1874,7 @@ func (h *AccountHandler) GetStats(c *gin.Context) {
 
 	stats, err := h.accountUsageService.GetAccountUsageStats(c.Request.Context(), accountID, startTime, endTime)
 	if err != nil {
-		response.ErrorFrom(c, err)
+		scopedOpenAIError(c, err)
 		return
 	}
 
@@ -2218,6 +2231,10 @@ func (h *AccountHandler) BatchCreate(c *gin.Context) {
 	}
 	for _, item := range req.Accounts {
 		if err := service.ValidateOpenAILongContextBillingExtra(item.Platform, item.Extra); err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		if err := service.ValidateOpenAIIgnoreDefaultServiceTierDowngradeExtra(item.Platform, item.Extra); err != nil {
 			response.ErrorFrom(c, err)
 			return
 		}
@@ -3039,9 +3056,43 @@ func (h *AccountHandler) availableModelsForAccount(account *service.Account) any
 		return models
 	}
 
-	// TypeSafe 账号只服务 System One 原生模型（上游合并新增；我方此处是返回模型列表的辅助函数）。
 	if account.IsTypeSafe() {
-		return []claude.Model{{ID: typesafe.JevLatestModel, Type: "model", DisplayName: typesafe.JevLatestModel}}
+		mapping := account.GetModelMapping()
+		if len(mapping) == 0 {
+			allowed := account.GetConfiguredAllowedModels()
+			if len(allowed) > 0 {
+				ids := append([]string(nil), allowed...)
+				sort.Strings(ids)
+				models := make([]claude.Model, 0, len(ids))
+				for _, id := range ids {
+					models = append(models, claude.Model{ID: id, Type: "model", DisplayName: id})
+				}
+				return models
+			}
+			return []claude.Model{{ID: typesafe.JevLatestModel, Type: "model", DisplayName: typesafe.JevLatestModel}}
+		}
+		requestedModels := make([]string, 0, len(mapping))
+		for requestedModel := range mapping {
+			requestedModels = append(requestedModels, requestedModel)
+		}
+		sort.Strings(requestedModels)
+		models := make([]claude.Model, 0, len(requestedModels))
+		for _, requestedModel := range requestedModels {
+			models = append(models, claude.Model{ID: requestedModel, Type: "model", DisplayName: requestedModel})
+		}
+		return models
+	}
+
+	if account.IsOllamaCloud() && len(account.GetModelMapping()) == 0 {
+		allowed := account.GetOllamaCloudOutboundModels()
+		if len(allowed) == 0 {
+			allowed = service.DefaultOllamaCloudModelIDs()
+		}
+		models := make([]claude.Model, 0, len(allowed))
+		for _, id := range allowed {
+			models = append(models, claude.Model{ID: id, Type: "model", DisplayName: id})
+		}
+		return models
 	}
 
 	// Handle Claude/Anthropic accounts

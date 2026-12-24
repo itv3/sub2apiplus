@@ -147,6 +147,12 @@ func (h *OpenAIGatewayHandler) writeCodexModelsResponseWithPolicy(c *gin.Context
 			return
 		}
 	}
+	if h != nil && h.gatewayService != nil && group != nil && manifest != nil {
+		if len(manifest.Body) > 0 {
+			manifest.ETag = service.CodexModelsManifestETag(manifest.Body)
+		}
+		h.gatewayService.RecordCodexModelsManifestETag(group.ID, manifest)
+	}
 	writeCodexModelsResponseForClient(c, manifest, clientETag)
 }
 

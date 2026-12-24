@@ -30,6 +30,10 @@ func (s *OpenAIGatewayService) doOpenAIUpstream(request *http.Request, proxyURL 
 			return response, err
 		}
 	}
+	// 在所有读写或改写请求体的步骤（含插件）完成后，再按账号开关压缩最终出站请求体。
+	if err := applyCodexRequestCompression(request, account); err != nil {
+		return nil, err
+	}
 	return doOpenAIAPIKeyHTTPTransport(s.httpUpstream, request, proxyURL, account, nil)
 }
 

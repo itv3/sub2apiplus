@@ -29,8 +29,12 @@ type openAIImagesJSONKeepalive struct {
 
 // StartOpenAIImagesJSONKeepalive 为非流式 Images 请求启动空白心跳。
 // 间隔不大于 0 时关闭此功能。
+// 原生 Codex 图片客户端用 HTTP 状态区分成功和错误，保存该状态直到收到结果。
 func StartOpenAIImagesJSONKeepalive(c *gin.Context, interval time.Duration) func() {
 	if c == nil || c.Writer == nil || interval <= 0 {
+		return func() {}
+	}
+	if c.GetHeader("X-Codex-Image-Turn-Id") != "" {
 		return func() {}
 	}
 	originalWriter := c.Writer

@@ -147,7 +147,8 @@ func openAIResponsesSupportedExtraKey(account *Account) string {
 // ProbeOpenAIAPIKeyResponsesSupport 探测 OpenAI APIKey 账号上游是否支持
 // /v1/responses 端点，并将结果持久化到对应 profile 的 capability 键。
 //
-// 调用时机：账号创建/更新后，且仅当 platform=openai && type=apikey 时。
+// 调用时机：账号创建/更新后，且仅当 platform=openai / 国产供应商 / ollama_cloud
+// && type=apikey 时。
 //
 // 探测策略（参见包文档 internal/pkg/openai_compat）：
 //   - mimic 账号固定走 Responses 伪装链路，跳过探测，避免只写不读的付费探测请求
@@ -158,6 +159,8 @@ func openAIResponsesSupportedExtraKey(account *Account) string {
 //   - 其他非 2xx（401/422/400/5xx 等）→ 端点存在但无法判定工具能力,保守写 true
 //   - 网络层失败（连接错误、超时）→ 不写标记，保持 unknown
 //     （后续请求仍按"现状即证据"默认走 Responses）
+//
+// 例外：国产供应商与 ollama_cloud 不走网络探测，直接按协议落标（见分支内注释）。
 //
 // 该方法是幂等的：重复调用会以最新探测结果覆盖标记。
 //
@@ -178,17 +181,39 @@ func (s *AccountTestService) ProbeOpenAIAPIKeyResponsesSupport(ctx context.Conte
 		// 例外：deepseek / kimi 的固定 responses 和 adaptive 账号使用官方原生
 		// Responses 端点，落标 force_responses；其余协议显式重置为 auto，避免
 		// 切换后残留强制模式。
+		// ollama_cloud 与 CN 分支同款：C31 落地后 ollama 有原生 Responses 端点
+		// （/v1/responses，non-stateful），adaptive / responses 协议直接落标
+		// force_responses，无需网络探测（探测的 2xx/404 判定对它无意义）；
+		// 显式 chat_completions 锁 CC，重置为 auto 防残留强制模式。
+		// 落标失败必须结构化告警（openai_responses_probe_marker_persist_failed）：
+		// 静默吞掉会让旧 marker 残留且无任何可观测信号，与运维预期相悖。
 		if account.UsesNativeCNResponses() {
-			_ = s.accountRepo.UpdateExtra(ctx, account.ID, map[string]any{
+			if err := s.accountRepo.UpdateExtra(ctx, account.ID, map[string]any{
 				openai_compat.ExtraKeyResponsesMode:      string(openai_compat.ResponsesSupportModeForceResponses),
 				openai_compat.ExtraKeyResponsesSupported: true,
-			})
+			}); err != nil {
+				slog.Warn("openai_responses_probe_marker_persist_failed",
+					"account_id", account.ID,
+					"account_name", account.Name,
+					"platform", account.Platform,
+					"responses_mode", string(openai_compat.ResponsesSupportModeForceResponses),
+					"err", err,
+				)
+			}
 			return
 		}
-		_ = s.accountRepo.UpdateExtra(ctx, account.ID, map[string]any{
+		if err := s.accountRepo.UpdateExtra(ctx, account.ID, map[string]any{
 			openai_compat.ExtraKeyResponsesMode:      string(openai_compat.ResponsesSupportModeAuto),
 			openai_compat.ExtraKeyResponsesSupported: false,
-		})
+		}); err != nil {
+			slog.Warn("openai_responses_probe_marker_persist_failed",
+				"account_id", account.ID,
+				"account_name", account.Name,
+				"platform", account.Platform,
+				"responses_mode", string(openai_compat.ResponsesSupportModeAuto),
+				"err", err,
+			)
+		}
 		return
 	}
 	if account.Platform != PlatformOpenAI {
@@ -197,6 +222,11 @@ func (s *AccountTestService) ProbeOpenAIAPIKeyResponsesSupport(ctx context.Conte
 	}
 	if account.IsOpenAIAPIKeyCodexMimicEnabled() {
 		logger.LegacyPrintf("service.openai_probe", "probe_skip_mimic_fixed_responses: account_id=%d", accountID)
+		return
+	}
+
+	// force_responses / force_chat_completions 下 ResolveResponsesSupport 优先读 mode，探测标记不可达，探测只会白跑一次上游调用，直接跳过。
+	if mode, _ := account.Extra[openai_compat.ExtraKeyResponsesMode].(string); openai_compat.NormalizeResponsesSupportMode(mode) != openai_compat.ResponsesSupportModeAuto {
 		return
 	}
 
@@ -229,7 +259,7 @@ func (s *AccountTestService) ProbeOpenAIAPIKeyResponsesSupport(ctx context.Conte
 	req = req.WithContext(WithHTTPUpstreamProfile(probeCtx, HTTPUpstreamProfileOpenAI))
 
 	// 账号级请求头覆写：能力探测与真实转发保持一致的最终头
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverridesWithContext(req.Context(), req.Header)
 
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {

@@ -38,7 +38,11 @@ func legacyNewOpenAIRequestViewZeroCopy(body []byte) openAIRequestView {
 
 	view := openAIRequestView{body: body}
 	var seen uint8
-	parseRawJSONView(body).ForEach(func(key, value gjson.Result) bool {
+	root := parseRawJSONView(body)
+	if !root.IsObject() {
+		return view
+	}
+	root.ForEach(func(key, value gjson.Result) bool {
 		switch key.Str {
 		case "model":
 			if seen&modelField == 0 {
@@ -67,8 +71,10 @@ func legacyNewOpenAIRequestViewZeroCopy(body []byte) openAIRequestView {
 			}
 		case "reasoning":
 			if seen&reasoningField == 0 {
-				view.ReasoningEffort = strings.TrimSpace(value.Get("effort").String())
-				seen |= reasoningField
+				if effort := value.Get("effort"); effort.Exists() {
+					view.ReasoningEffort = strings.TrimSpace(effort.String())
+					seen |= reasoningField
+				}
 			}
 		}
 		return seen != allRequestViewFields

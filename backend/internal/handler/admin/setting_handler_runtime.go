@@ -5,6 +5,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/websearch"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	"github.com/gin-gonic/gin"
@@ -484,7 +485,7 @@ func (h *SettingHandler) GetWebSearchEmulationConfig(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
-	response.Success(c, service.PopulateWebSearchUsage(c.Request.Context(), cfg))
+	response.Success(c, service.SanitizeWebSearchConfig(c.Request.Context(), cfg))
 }
 
 // UpdateWebSearchEmulationConfig 更新 Web Search 模拟配置
@@ -501,13 +502,13 @@ func (h *SettingHandler) UpdateWebSearchEmulationConfig(c *gin.Context) {
 		return
 	}
 
-	// Re-read (with sanitized api keys) to return current state
+	// 重新读取并返回脱敏后的最新配置，不回显已存密钥
 	updated, err := h.settingService.GetWebSearchEmulationConfig(c.Request.Context())
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
-	response.Success(c, service.PopulateWebSearchUsage(c.Request.Context(), updated))
+	response.Success(c, service.SanitizeWebSearchConfig(c.Request.Context(), updated))
 }
 
 // ResetWebSearchUsage 重置指定 provider 的配额用量
@@ -547,7 +548,8 @@ func (h *SettingHandler) TestWebSearchEmulation(c *gin.Context) {
 
 	result, err := service.TestWebSearch(c.Request.Context(), req.Query)
 	if err != nil {
-		response.ErrorFrom(c, err)
+		// 仅返回脱敏后的供应商、状态码与错误类别，不原样泄露代理凭据或上游正文
+		response.BadRequest(c, "Web search test failed: "+websearch.SanitizeError(err))
 		return
 	}
 	response.Success(c, result)

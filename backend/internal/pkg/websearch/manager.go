@@ -21,7 +21,7 @@ import (
 
 // ProviderConfig holds the configuration for a single search provider.
 type ProviderConfig struct {
-	Type         string `json:"type"`                    // ProviderTypeBrave | ProviderTypeTavily
+	Type         string `json:"type"`                    // ProviderTypeBrave | ProviderTypeTavily | ProviderTypeExa | ProviderTypeSearchAPI
 	APIKey       string `json:"api_key"`                 // secret
 	QuotaLimit   int64  `json:"quota_limit"`             // 0 = unlimited
 	SubscribedAt *int64 `json:"subscribed_at,omitempty"` // subscription start (unix seconds); quota resets monthly from this date
@@ -89,12 +89,12 @@ func NewManager(configs []ProviderConfig, redisClient *redis.Client) *Manager {
 // If the search fails due to a proxy error, the proxy is marked unavailable for 5 minutes.
 func (m *Manager) SearchWithBestProvider(ctx context.Context, req SearchRequest) (*SearchResponse, string, error) {
 	if strings.TrimSpace(req.Query) == "" {
-		return nil, "", fmt.Errorf("websearch: empty search query")
+		return nil, "", ErrEmptyQuery
 	}
 
 	candidates := m.filterAvailableProviders(ctx, req.ProxyURL)
 	if len(candidates) == 0 {
-		return nil, "", fmt.Errorf("websearch: no available provider (all exhausted, expired, or proxy unavailable)")
+		return nil, "", ErrNoProviderReady
 	}
 
 	selected := m.selectByQuotaWeight(ctx, candidates)
@@ -109,28 +109,33 @@ func (m *Manager) SearchWithBestProvider(ctx context.Context, req SearchRequest)
 			if incremented {
 				m.rollbackQuota(ctx, cfg)
 			}
+			safeErr := SanitizeError(err)
 			if isProxyError(err) {
 				m.markProxyUnavailable(ctx, cfg, req.ProxyURL)
 				if req.ProxyURL != "" {
 					// Account-level proxy is shared by all providers — no point
 					// trying others with the same broken proxy; signal account switch.
 					slog.Warn("websearch: account proxy error, aborting failover",
-						"provider", cfg.Type, "error", err)
-					return nil, "", fmt.Errorf("%w: %s", ErrProxyUnavailable, err.Error())
+						"provider", cfg.Type, "error", safeErr)
+					var pe *ProviderError
+					if errors.As(err, &pe) {
+						return nil, "", fmt.Errorf("%w: %w", ErrProxyUnavailable, pe)
+					}
+					return nil, "", fmt.Errorf("%w: %s", ErrProxyUnavailable, safeErr)
 				}
 				// Provider-specific proxy failed — try the next provider which
 				// may use a different (or no) proxy.
 				slog.Warn("websearch: provider proxy error, trying next provider",
-					"provider", cfg.Type, "error", err)
+					"provider", cfg.Type, "error", safeErr)
 				continue
 			}
 			slog.Warn("websearch: provider search failed",
-				"provider", cfg.Type, "error", err)
+				"provider", cfg.Type, "error", safeErr)
 			continue
 		}
 		return resp, cfg.Type, nil
 	}
-	return nil, "", fmt.Errorf("websearch: no available provider (all exhausted or failed)")
+	return nil, "", ErrAllProvidersExhausted
 }
 
 // filterAvailableProviders returns providers that have API keys, are not expired,
@@ -281,29 +286,14 @@ func isProxyError(err error) bool {
 	if err == nil {
 		return false
 	}
-	// Network-level errors (timeout, connection refused, DNS failure)
-	var netErr net.Error
-	if errors.As(err, &netErr) {
+	var pe *ProviderError
+	if errors.As(err, &pe) {
+		return pe.IsProxy
+	}
+	if errors.Is(err, ErrInvalidProxyURL) || errors.Is(err, ErrProxyConfigFailed) {
 		return true
 	}
-	var opErr *net.OpError
-	if errors.As(err, &opErr) {
-		return true
-	}
-	// TLS handshake failures (often caused by proxy intercepting/blocking)
-	var tlsErr *tls.RecordHeaderError
-	if errors.As(err, &tlsErr) {
-		return true
-	}
-	// String-based detection for wrapped errors
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "proxy") ||
-		strings.Contains(msg, "socks") ||
-		strings.Contains(msg, "connection refused") ||
-		strings.Contains(msg, "no such host") ||
-		strings.Contains(msg, "i/o timeout") ||
-		strings.Contains(msg, "tls handshake") ||
-		strings.Contains(msg, "certificate")
+	return isRawProxyOrNetworkError(err)
 }
 
 // --- Quota management ---
@@ -350,22 +340,37 @@ func (m *Manager) rollbackQuota(ctx context.Context, cfg ProviderConfig) {
 // --- Search execution ---
 
 // TestSearch executes a search using the first available provider without reserving quota.
-// Intended for admin test functionality only.
+// Intended for admin test functionality only, so a failure keeps each provider's error:
+// the admin needs to see why the test failed (bad key, quota, network), not a generic message.
 func (m *Manager) TestSearch(ctx context.Context, req SearchRequest) (*SearchResponse, string, error) {
 	if strings.TrimSpace(req.Query) == "" {
-		return nil, "", fmt.Errorf("websearch: empty search query")
+		return nil, "", ErrEmptyQuery
 	}
+	var failures []*ProviderError
 	for _, cfg := range m.configs {
 		if !m.isProviderAvailable(cfg) {
 			continue
 		}
 		resp, err := m.executeSearch(ctx, cfg, req)
 		if err != nil {
+			var pe *ProviderError
+			if errors.As(err, &pe) {
+				failures = append(failures, pe)
+			} else {
+				failures = append(failures, &ProviderError{
+					Provider: cfg.Type,
+					Category: "search failed",
+					IsProxy:  isProxyError(err),
+				})
+			}
 			continue
 		}
 		return resp, cfg.Type, nil
 	}
-	return nil, "", fmt.Errorf("websearch: no available provider")
+	if len(failures) > 0 {
+		return nil, "", &AllProvidersFailedError{Failures: failures}
+	}
+	return nil, "", ErrNoAvailableProvider
 }
 
 func (m *Manager) executeSearch(ctx context.Context, cfg ProviderConfig, req SearchRequest) (*SearchResponse, error) {
@@ -375,7 +380,15 @@ func (m *Manager) executeSearch(ctx context.Context, cfg ProviderConfig, req Sea
 	}
 	client, err := m.getOrCreateHTTPClient(proxyURL)
 	if err != nil {
-		return nil, fmt.Errorf("websearch: %w", err)
+		category := "proxy config error"
+		if errors.Is(err, ErrInvalidProxyURL) {
+			category = "invalid proxy URL"
+		}
+		return nil, &ProviderError{
+			Provider: cfg.Type,
+			Category: category,
+			IsProxy:  true,
+		}
 	}
 	provider := m.buildProvider(cfg, client)
 	return provider.Search(ctx, req)
@@ -391,6 +404,11 @@ func (m *Manager) getOrCreateHTTPClient(proxyURL string) (*http.Client, error) {
 		return c, nil
 	}
 	if len(m.clientCache) >= maxCachedClients {
+		for _, client := range m.clientCache {
+			if client != nil {
+				client.CloseIdleConnections()
+			}
+		}
 		m.clientCache = make(map[string]*http.Client)
 	}
 	c, err := newHTTPClient(proxyURL)
@@ -415,10 +433,10 @@ func newHTTPClient(proxyURL string) (*http.Client, error) {
 	if proxyURL != "" {
 		parsed, err := url.Parse(proxyURL)
 		if err != nil {
-			return nil, fmt.Errorf("invalid proxy URL %q: %w", proxyURL, err)
+			return nil, ErrInvalidProxyURL
 		}
 		if err := proxyutil.ConfigureTransportProxy(transport, parsed); err != nil {
-			return nil, fmt.Errorf("configure proxy: %w", err)
+			return nil, ErrProxyConfigFailed
 		}
 	}
 	return &http.Client{Transport: transport, Timeout: searchRequestTimeout}, nil
@@ -464,6 +482,10 @@ func (m *Manager) buildProvider(cfg ProviderConfig, client *http.Client) Provide
 		return NewBraveProvider(cfg.APIKey, client)
 	case tavilyProviderName:
 		return NewTavilyProvider(cfg.APIKey, client)
+	case exaProviderName:
+		return NewExaProvider(cfg.APIKey, client)
+	case searchAPIProviderName:
+		return NewSearchAPIProvider(cfg.APIKey, client)
 	default:
 		slog.Warn("websearch: unknown provider type, falling back to brave",
 			"type", cfg.Type)

@@ -3,13 +3,19 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/websearch"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
 
@@ -418,7 +424,10 @@ func TestShouldEmulateWebSearchFor_AccountChannelModes(t *testing.T) {
 
 	settingSvc := newSettingServiceForWebSearchTest(true)
 	groupID := int64(42)
-	for _, platform := range []string{PlatformOpenAI, PlatformAnthropic} {
+	platforms := []string{
+		PlatformOpenAI, PlatformAnthropic, PlatformZhipu, PlatformCommandCode, PlatformOpenCodeGo, PlatformMiniMax,
+	}
+	for _, platform := range platforms {
 		for _, accountType := range []string{AccountTypeAPIKey, AccountTypeOAuth, AccountTypeSetupToken} {
 			for _, mode := range []string{WebSearchModeDefault, WebSearchModeEnabled, WebSearchModeDisabled} {
 				for _, channelEnabled := range []bool{false, true} {
@@ -462,4 +471,149 @@ func TestShouldEmulateWebSearchFor_AccountChannelModes(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestWriteEmulatedWebSearch_SanitizesErrorsLogsAndFailoverAcrossAnthropicAndOpenAIMessages(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const (
+		secretProxyUser = "SYNTH_GW_PROXY_USER_301"
+		secretProxyPass = "SYNTH_GW_PROXY_PASS_302"
+		secretAPIKey    = "SYNTH_GW_API_KEY_303"
+	)
+	secrets := []string{secretProxyUser, secretProxyPass, secretAPIKey}
+	assertNoSecrets := func(t *testing.T, text string) {
+		t.Helper()
+		for _, mark := range secrets {
+			require.NotContains(t, text, mark)
+		}
+	}
+
+	previousManager := getWebSearchManager()
+	previousConfig := webSearchEmulationCache.Load()
+	t.Cleanup(func() {
+		SetWebSearchManager(previousManager)
+		if previousConfig == nil {
+			clearGlobalWebSearchConfig()
+		} else {
+			webSearchEmulationCache.Store(previousConfig)
+		}
+	})
+
+	settingSvc := newSettingServiceForWebSearchTest(true)
+	setGlobalWebSearchConfig(&WebSearchEmulationConfig{
+		Enabled: true,
+		Providers: []WebSearchProviderConfig{
+			{Type: websearch.ProviderTypeExa, APIKey: secretAPIKey},
+		},
+	})
+
+	t.Run("账号代理错误触发UpstreamFailoverError且JSON/SSE与日志均脱敏", func(t *testing.T) {
+		SetWebSearchManager(websearch.NewManager([]websearch.ProviderConfig{
+			{Type: websearch.ProviderTypeExa, APIKey: secretAPIKey},
+		}, nil))
+
+		proxyID := int64(99)
+		account := &Account{
+			ID:       501,
+			Name:     "ws-proxy-test",
+			Platform: PlatformOpenAI,
+			Type:     AccountTypeAPIKey,
+			ProxyID:  &proxyID,
+			Proxy: &Proxy{
+				ID:       proxyID,
+				Protocol: "http",
+				Host:     "proxy.example\x7f",
+				Port:     8080,
+				Username: secretProxyUser,
+				Password: secretProxyPass,
+			},
+			Extra: map[string]any{featureKeyWebSearchEmulation: WebSearchModeEnabled},
+		}
+
+		for _, tc := range []struct {
+			name   string
+			stream bool
+		}{
+			{name: "json", stream: false},
+			{name: "sse", stream: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var logBuf bytes.Buffer
+				oldLogger := slog.Default()
+				slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+				t.Cleanup(func() { slog.SetDefault(oldLogger) })
+
+				body := []byte(`{"model":"claude-sonnet-4-6","stream":` + map[bool]string{true: "true", false: "false"}[tc.stream] + `,"tools":[{"type":"web_search_20250305"}],"messages":[{"role":"user","content":"latest go release"}]}`)
+
+				// 1. Anthropic 网关路径（handleWebSearchEmulation）
+				recAnthropic := httptest.NewRecorder()
+				cAnthropic, _ := gin.CreateTestContext(recAnthropic)
+				cAnthropic.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body))
+				gw := &GatewayService{settingService: settingSvc}
+				parsed := &ParsedRequest{Model: "claude-sonnet-4-6", Stream: tc.stream, Body: NewRequestBodyRef(body)}
+				_, err := gw.handleWebSearchEmulation(context.Background(), cAnthropic, account, parsed)
+				var failoverErr *UpstreamFailoverError
+				require.ErrorAs(t, err, &failoverErr)
+				require.Equal(t, http.StatusBadGateway, failoverErr.StatusCode)
+				require.Contains(t, string(failoverErr.ResponseBody), "exa: invalid proxy URL")
+				assertNoSecrets(t, string(failoverErr.ResponseBody))
+				assertNoSecrets(t, err.Error())
+				assertNoSecrets(t, recAnthropic.Body.String())
+
+				// 2. OpenAI 兼容 /v1/messages 路径（ForwardAsAnthropic 拦截分支）
+				recOpenAI := httptest.NewRecorder()
+				cOpenAI, _ := gin.CreateTestContext(recOpenAI)
+				cOpenAI.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body))
+				oaiGW := &OpenAIGatewayService{settingService: settingSvc}
+				_, err = oaiGW.ForwardAsAnthropic(context.Background(), cOpenAI, account, body, "", "")
+				failoverErr = nil
+				require.ErrorAs(t, err, &failoverErr)
+				require.Contains(t, string(failoverErr.ResponseBody), "exa: invalid proxy URL")
+				assertNoSecrets(t, string(failoverErr.ResponseBody))
+				assertNoSecrets(t, err.Error())
+				assertNoSecrets(t, recOpenAI.Body.String())
+				assertNoSecrets(t, logBuf.String())
+			})
+		}
+	})
+
+	t.Run("供应商级代理错误耗尽时JSON/SSE与日志均脱敏", func(t *testing.T) {
+		SetWebSearchManager(websearch.NewManager([]websearch.ProviderConfig{
+			{
+				Type:     websearch.ProviderTypeSearchAPI,
+				APIKey:   secretAPIKey,
+				ProxyURL: "ftp://" + secretProxyUser + ":" + secretProxyPass + "@proxy.example:21",
+			},
+		}, nil))
+
+		account := &Account{
+			ID:       502,
+			Name:     "ws-exhausted-test",
+			Platform: PlatformOpenAI,
+			Type:     AccountTypeAPIKey,
+			Extra:    map[string]any{featureKeyWebSearchEmulation: WebSearchModeEnabled},
+		}
+
+		for _, stream := range []bool{false, true} {
+			var logBuf bytes.Buffer
+			oldLogger := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+			t.Cleanup(func() { slog.SetDefault(oldLogger) })
+
+			body := []byte(`{"model":"claude-sonnet-4-6","stream":` + map[bool]string{true: "true", false: "false"}[stream] + `,"tools":[{"type":"web_search_20250305"}],"messages":[{"role":"user","content":"latest go release"}]}`)
+
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body))
+
+			oaiGW := &OpenAIGatewayService{settingService: settingSvc}
+			_, err := oaiGW.ForwardAsAnthropic(context.Background(), c, account, body, "", "")
+			require.Error(t, err)
+			require.False(t, errors.Is(err, websearch.ErrProxyUnavailable))
+			require.Contains(t, err.Error(), "all exhausted or failed")
+			assertNoSecrets(t, err.Error())
+			assertNoSecrets(t, logBuf.String())
+			require.Contains(t, logBuf.String(), "searchapi: proxy config error")
+		}
+	})
 }

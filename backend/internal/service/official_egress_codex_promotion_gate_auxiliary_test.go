@@ -95,7 +95,8 @@ func TestCodexAlphaSearchWireReplaysApprovedSemanticsOnTargetRelease(t *testing.
 	require.Len(t, commandDigests, len(phases), "同一运行两阶段的 commands 哈希必须不同")
 }
 
-// codexGateImageEditMultipart 构造 multipart 形态的图像编辑入站请求（含 n 与 mask），
+// codexGateImageEditMultipart 构造 multipart 形态的图像编辑入站请求（含 n；受管 OAuth
+// 已在发送前拒绝会被静默丢弃的 mask，故合法受管编辑正例仅附带 image 分段），
 // 用来确认网关改用 JSON data URL 出站。
 func codexGateImageEditMultipart(t *testing.T) ([]byte, string) {
 	t.Helper()
@@ -109,7 +110,6 @@ func codexGateImageEditMultipart(t *testing.T) ([]byte, string) {
 	}
 	for _, part := range []struct{ name, file, content string }{
 		{"image", "source.png", "png-image-content"},
-		{"mask", "mask.png", "png-mask-content"},
 	} {
 		header := make(textproto.MIMEHeader)
 		header.Set("Content-Disposition", `form-data; name="`+part.name+`"; filename="`+part.file+`"`)

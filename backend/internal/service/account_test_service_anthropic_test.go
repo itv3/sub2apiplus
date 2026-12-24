@@ -29,7 +29,7 @@ func TestAccountTestService_AnthropicAPIKeyMimicUsesFullGatewayRequest(t *testin
 		{
 			name:        "关闭兼容时保持普通 API Key 测试形态",
 			mimic:       false,
-			wantHeader:  claude.APIKeyBetaHeader,
+			wantHeader:  "",
 			wantContext: false,
 		},
 	}
@@ -116,10 +116,8 @@ func TestAccountTestService_AnthropicAPIKeyMimicUsesFullGatewayRequest(t *testin
 				require.Equal(t, parsed.SessionID, getHeaderRaw(req.Header, "X-Claude-Code-Session-Id"))
 			} else {
 				require.NotContains(t, betaHeader, claude.BetaContext1M)
-				// 普通 API Key 测试仍走旧 Claude Code 风格 payload，system 不是三段 mimic 结构。
-				system := gjson.GetBytes(body, "system")
-				require.True(t, system.IsArray())
-				require.NotEqual(t, 3, len(system.Array()))
+				// 直连官方 API Key 关闭兼容时走标准探针 payload，不携带 Claude Code system 结构。
+				require.False(t, gjson.GetBytes(body, "system").Exists())
 			}
 		})
 	}

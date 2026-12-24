@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"compress/gzip"
 	"compress/zlib"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -19,7 +21,8 @@ const (
 	jsonUTF8BOMLen            = 3
 	// maxDecompressedBodySize limits the decompressed request body to 64 MB
 	// to prevent decompression bomb attacks.
-	maxDecompressedBodySize = 64 << 20
+	maxDecompressedBodySize  = 64 << 20
+	maxRequestZstdWindowSize = 8 << 20
 )
 
 // PrereadBody 回填已读取完成的请求体：作为 io.ReadCloser 可被再次顺序消费
@@ -64,11 +67,33 @@ func (p *PrereadBody) Bytes() []byte {
 // 已由 PrereadBody 回填的请求体直接返回其完整切片（零拷贝），不检查内部
 // reader 是否已被消费——见 PrereadBody 的文档说明。
 func ReadRequestBodyWithPrealloc(req *http.Request) ([]byte, error) {
+	body, err := readRequestBodyWithBudget(req)
+	return body.data, err
+}
+
+// requestBodyBuffer carries only allocations owned by the current helper.
+// Borrowed input (notably PrereadBody) has no charge to release: its original
+// owner may still retain it even if normalization creates a replacement.
+type requestBodyBuffer struct {
+	data    []byte
+	charged int64
+}
+
+func (b *requestBodyBuffer) release(ctx context.Context) {
+	charged := b.charged
+	*b = requestBodyBuffer{}
+	releaseRequestBodyMemory(ctx, charged)
+}
+
+func readRequestBodyWithBudget(req *http.Request) (requestBodyBuffer, error) {
 	if req == nil || req.Body == nil {
-		return nil, nil
+		return requestBodyBuffer{}, nil
+	}
+	if err := req.Context().Err(); err != nil {
+		return requestBodyBuffer{}, err
 	}
 	if preread, ok := req.Body.(*PrereadBody); ok {
-		return preread.Bytes(), nil
+		return requestBodyBuffer{data: preread.Bytes()}, nil
 	}
 
 	capHint := requestBodyReadInitCap
@@ -83,9 +108,14 @@ func ReadRequestBodyWithPrealloc(req *http.Request) ([]byte, error) {
 		}
 	}
 
-	raw, err := readRequestBodyChunks(req.Body, capHint, req.ContentLength)
+	startedAt := time.Now()
+	raw, err := readRequestBodyChunksWithBudget(req.Context(), req.Body, capHint, req.ContentLength)
 	if err != nil {
-		return nil, err
+		var readErr *RequestBodyReadError
+		if errors.As(err, &readErr) {
+			readErr.Elapsed = time.Since(startedAt)
+		}
+		return requestBodyBuffer{}, err
 	}
 
 	enc := strings.ToLower(strings.TrimSpace(req.Header.Get("Content-Encoding")))
@@ -93,14 +123,15 @@ func ReadRequestBodyWithPrealloc(req *http.Request) ([]byte, error) {
 		return raw, nil
 	}
 
-	decoded, err := decompressRequestBody(enc, raw)
+	defer raw.release(req.Context())
+	decoded, err := decompressRequestBodyWithBudget(req.Context(), enc, raw.data)
 	if err != nil {
-		return nil, fmt.Errorf("decode Content-Encoding %q: %w", enc, err)
+		return requestBodyBuffer{}, fmt.Errorf("decode Content-Encoding %q: %w", enc, err)
 	}
 
 	req.Header.Del("Content-Encoding")
 	req.Header.Del("Content-Length")
-	req.ContentLength = int64(len(decoded))
+	req.ContentLength = int64(len(decoded.data))
 
 	return decoded, nil
 }
@@ -108,7 +139,13 @@ func ReadRequestBodyWithPrealloc(req *http.Request) ([]byte, error) {
 // Read bounded chunks as bytes arrive, then assemble the exact-size result.
 // This avoids doubling large buffers or eagerly allocating an untrusted
 // Content-Length before the corresponding bytes have arrived.
-func readRequestBodyChunks(reader io.Reader, initialCapacity int, contentLength int64) ([]byte, error) {
+func readRequestBodyChunksWithBudget(ctx context.Context, reader io.Reader, initialCapacity int, contentLength int64) (result requestBodyBuffer, err error) {
+	var reserved int64
+	defer func() {
+		// Chunks and the EOF probe are temporary once the final buffer is
+		// assembled. On failure there is no result, so refund all allocations.
+		releaseRequestBodyMemory(ctx, reserved-result.charged)
+	}()
 	capacity := initialCapacity
 	var chunks [][]byte
 	total := 0
@@ -117,16 +154,28 @@ func readRequestBodyChunks(reader io.Reader, initialCapacity int, contentLength 
 		if remaining := contentLength - int64(total); remaining >= 0 && remaining < int64(chunkCapacity) {
 			chunkCapacity = int(remaining) + 1
 		}
+		if err := reserveRequestBodyMemory(ctx, int64(chunkCapacity)); err != nil {
+			return requestBodyBuffer{}, err
+		}
+		reserved += int64(chunkCapacity)
 		chunk := make([]byte, chunkCapacity)
 		n := 0
 		var err error
 		for n < len(chunk) && err == nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return requestBodyBuffer{}, &RequestBodyReadError{Err: ctxErr, BytesRead: int64(total + n)}
+			}
 			var read int
 			read, err = reader.Read(chunk[n:])
 			n += read
 		}
+		// Report the read error before the context: on HTTP/1 a read deadline
+		// also cancels the request context, which would hide the timeout.
 		if err != nil && err != io.EOF {
-			return nil, err
+			return requestBodyBuffer{}, &RequestBodyReadError{Err: err, BytesRead: int64(total + n)}
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return requestBodyBuffer{}, &RequestBodyReadError{Err: ctxErr, BytesRead: int64(total + n)}
 		}
 		if n > 0 {
 			chunks = append(chunks, chunk[:n])
@@ -134,17 +183,21 @@ func readRequestBodyChunks(reader io.Reader, initialCapacity int, contentLength 
 		}
 		if err != nil {
 			if len(chunks) == 0 {
-				return chunk[:0], nil
+				return requestBodyBuffer{}, nil
 			}
 			if len(chunks) == 1 {
-				return chunks[0], nil
+				return requestBodyBuffer{data: chunks[0], charged: int64(cap(chunks[0]))}, nil
 			}
+			if err := reserveRequestBodyMemory(ctx, int64(total)); err != nil {
+				return requestBodyBuffer{}, err
+			}
+			reserved += int64(total)
 			body := make([]byte, total)
 			offset := 0
 			for _, part := range chunks {
 				offset += copy(body[offset:], part)
 			}
-			return body, nil
+			return requestBodyBuffer{data: body, charged: int64(total)}, nil
 		}
 		if capacity < requestBodyReadMaxInitCap {
 			capacity *= 2
@@ -158,202 +211,102 @@ func readRequestBodyChunks(reader io.Reader, initialCapacity int, contentLength 
 // ReadLenientJSONRequestBodyWithPrealloc reads a request body and normalizes
 // JSON string control bytes before strict validation.
 func ReadLenientJSONRequestBodyWithPrealloc(req *http.Request, maxNormalizedBytes int64) ([]byte, error) {
-	body, err := ReadRequestBodyWithPrealloc(req)
-	if err != nil {
-		return nil, err
-	}
-	return NormalizeLenientJSONRequestBody(body, maxNormalizedBytes)
-}
-
-// ReadAdmittedLenientJSONRequestBody 仅供已取得整次请求内存额度的入口使用。
-// 已知未压缩长度时直接读入精确大小的正文，避免分块合并的一份完整副本。
-// 压缩正文直接从入站流解码，不同时保存完整的压缩原文与解压结果；未知长度的大正文
-// 在非内存文件系统暂存，不能依据压缩帧内不可信的长度提前分配大内存。
-func ReadAdmittedLenientJSONRequestBody(req *http.Request, maxNormalizedBytes int64) ([]byte, error) {
-	return ReadAdmittedLenientJSONRequestBodyWithReservation(req, maxNormalizedBytes, nil)
-}
-
-// ReadAdmittedLenientJSONRequestBodyWithReservation 在规范化输出分配前通知准入器其确切长度。
-// beforeNormalize 返回错误时不生成输出副本；原请求的预留仍由调用方负责统一释放。
-func ReadAdmittedLenientJSONRequestBodyWithReservation(req *http.Request, maxNormalizedBytes int64, beforeNormalize func(int) error) ([]byte, error) {
-	return readAdmittedLenientJSONRequestBodyAllocated(req, maxNormalizedBytes, beforeNormalize, allocateRequestBodyHeap)
-}
-
-func readAdmittedLenientJSONRequestBodyAllocated(req *http.Request, maxNormalizedBytes int64, beforeNormalize func(int) error, allocate requestBodyAllocator) ([]byte, error) {
-	if maxNormalizedBytes <= 0 {
-		maxNormalizedBytes = maxDecompressedBodySize
-	}
-	if req == nil || req.Body == nil {
+	if req == nil {
 		return nil, nil
 	}
-	if err := req.Context().Err(); err != nil {
-		return nil, err
-	}
-	if preread, ok := req.Body.(*PrereadBody); ok {
-		return normalizeLenientJSONRequestBodyAllocated(preread.Bytes(), maxNormalizedBytes, beforeNormalize, allocate)
-	}
-	encoding := strings.ToLower(strings.TrimSpace(req.Header.Get("Content-Encoding")))
-	if encoding == "" || encoding == "identity" {
-		if req.ContentLength > maxNormalizedBytes {
-			return nil, &http.MaxBytesError{Limit: maxNormalizedBytes}
-		}
-		reader := requestBodyContextReader{ctx: req.Context(), reader: http.MaxBytesReader(nil, req.Body, maxNormalizedBytes)}
-		var body []byte
-		var err error
-		if req.ContentLength > 0 {
-			body, err = allocateRequestBodySize(req.ContentLength, allocate)
-			if err != nil {
-				return nil, err
-			}
-			if _, err = io.ReadFull(reader, body); err != nil {
-				return nil, err
-			}
-			// 读取终止状态，保留底层上传错误，并拒绝声明长度之外的额外字节。
-			var tail [1]byte
-			if n, readErr := io.ReadFull(reader, tail[:]); n != 0 || readErr != io.EOF {
-				if readErr != nil {
-					return nil, readErr
-				}
-				return nil, errors.New("request body exceeds Content-Length")
-			}
-		} else {
-			body, err = readAdmittedBodyStreamAllocated(req.Context(), reader, 0, AdmittedBodyReadHooks{}, newRequestBodySpool, allocate)
-			if err != nil {
-				return nil, err
-			}
-		}
-		return normalizeLenientJSONRequestBodyAllocated(body, maxNormalizedBytes, beforeNormalize, allocate)
-	}
-
-	// 压缩传输本身与解压后的 JSON 各自受相同上限约束；读到上限后还会读取一个
-	// 字节确认 EOF，超限返回 MaxBytesError，而不是把截断的 JSON 当成成功结果。
-	source := http.MaxBytesReader(nil, req.Body, maxNormalizedBytes)
-	contextSource := requestBodyContextReader{ctx: req.Context(), reader: source}
-	var decoded io.Reader
-	var closeDecoder func()
-	switch encoding {
-	case "zstd":
-		// 解压后的字节上限不能阻止解码器先按帧头分配巨大的历史窗口。
-		// 保留常用 8MiB 窗口兼容性，更大窗口最多使用本次已准入的正文上限。
-		windowLimit := uint64(max(maxNormalizedBytes, 8<<20))
-		decoder, err := zstd.NewReader(contextSource,
-			zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true),
-			zstd.WithDecoderMaxWindow(windowLimit), zstd.WithDecoderMaxMemory(windowLimit))
-		if err != nil {
-			return nil, fmt.Errorf("decode Content-Encoding %q: %w", encoding, err)
-		}
-		decoded, closeDecoder = decoder, decoder.Close
-	case "gzip", "x-gzip":
-		decoder, err := gzip.NewReader(contextSource)
-		if err != nil {
-			return nil, fmt.Errorf("decode Content-Encoding %q: %w", encoding, err)
-		}
-		decoded, closeDecoder = decoder, func() { _ = decoder.Close() }
-	case "deflate":
-		decoder, err := zlib.NewReader(contextSource)
-		if err != nil {
-			return nil, fmt.Errorf("decode Content-Encoding %q: %w", encoding, err)
-		}
-		decoded, closeDecoder = decoder, func() { _ = decoder.Close() }
-	default:
-		return nil, fmt.Errorf("decode Content-Encoding %q: unsupported Content-Encoding", encoding)
-	}
-	// defer 只捕获变量，完成解码时清空方法值；不能把 decoder.Close 方法值
-	// 固定在 defer 里直到整个 handler 正文读取结束，否则历史窗口仍被保活。
-	defer func() {
-		if closeDecoder != nil {
-			closeDecoder()
-		}
-	}()
-	bounded := http.MaxBytesReader(nil, io.NopCloser(decoded), maxNormalizedBytes)
-	body, err := readAdmittedBodyStreamAllocated(req.Context(), bounded, maxNormalizedBytes, AdmittedBodyReadHooks{
-		ReadDone: func() error {
-			closeDecoder()
-			closeDecoder = nil
-			decoded = nil
-			bounded = nil
-			// deflate 等解码器可以先于 wire 结束。暂存完成后先释放解码器引用、
-			// 检查上传尾部，再分配最终正文；解除引用不承诺立即回收，不强制 GC。
-			_, err := io.Copy(io.Discard, contextSource)
-			return err
-		},
-	}, newRequestBodySpool, allocate)
-	if err != nil {
-		return nil, fmt.Errorf("decode Content-Encoding %q: %w", encoding, err)
-	}
-	body, err = normalizeLenientJSONRequestBodyAllocated(body, maxNormalizedBytes, beforeNormalize, allocate)
+	body, err := readRequestBodyWithBudget(req)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Del("Content-Encoding")
-	req.Header.Del("Content-Length")
-	req.ContentLength = int64(len(body))
-	return body, nil
+	normalized, err := normalizeLenientJSONRequestBody(req.Context(), body.data, maxNormalizedBytes)
+	if err != nil || normalized.charged > 0 {
+		body.release(req.Context())
+	}
+	return normalized.data, err
 }
 
 func decompressRequestBody(encoding string, raw []byte) ([]byte, error) {
+	body, err := decompressRequestBodyWithBudget(context.Background(), encoding, raw)
+	return body.data, err
+}
+
+func decompressRequestBodyWithBudget(ctx context.Context, encoding string, raw []byte) (requestBodyBuffer, error) {
+	var reader io.Reader
 	switch encoding {
 	case "zstd":
-		dec, err := zstd.NewReader(bytes.NewReader(raw))
+		if err := reserveRequestBodyMemory(ctx, maxRequestZstdWindowSize); err != nil {
+			return requestBodyBuffer{}, err
+		}
+		defer releaseRequestBodyMemory(ctx, maxRequestZstdWindowSize)
+		dec, err := zstd.NewReader(bytes.NewReader(raw),
+			zstd.WithDecoderConcurrency(1),
+			zstd.WithDecoderMaxWindow(maxRequestZstdWindowSize),
+			zstd.WithDecoderMaxMemory(maxDecompressedBodySize))
 		if err != nil {
-			return nil, err
+			return requestBodyBuffer{}, err
 		}
 		defer dec.Close()
-		return io.ReadAll(io.LimitReader(dec, maxDecompressedBodySize))
+		reader = dec
 	case "gzip", "x-gzip":
 		gr, err := gzip.NewReader(bytes.NewReader(raw))
 		if err != nil {
-			return nil, err
+			return requestBodyBuffer{}, err
 		}
 		defer func() { _ = gr.Close() }()
-		return io.ReadAll(io.LimitReader(gr, maxDecompressedBodySize))
+		reader = gr
 	case "deflate":
 		zr, err := zlib.NewReader(bytes.NewReader(raw))
 		if err != nil {
-			return nil, err
+			return requestBodyBuffer{}, err
 		}
 		defer func() { _ = zr.Close() }()
-		return io.ReadAll(io.LimitReader(zr, maxDecompressedBodySize))
+		reader = zr
 	default:
-		return nil, errors.New("unsupported Content-Encoding")
+		return requestBodyBuffer{}, errors.New("unsupported Content-Encoding")
 	}
+	decoded, err := readRequestBodyChunksWithBudget(ctx, io.LimitReader(reader, maxDecompressedBodySize+1), requestBodyReadInitCap, -1)
+	if err != nil {
+		return requestBodyBuffer{}, err
+	}
+	if len(decoded.data) > maxDecompressedBodySize {
+		decoded.release(ctx)
+		return requestBodyBuffer{}, &http.MaxBytesError{Limit: maxDecompressedBodySize}
+	}
+	return decoded, nil
 }
 
 // NormalizeLenientJSONRequestBody escapes raw control bytes that broken
 // OpenAI-compatible clients sometimes place inside JSON strings.
 func NormalizeLenientJSONRequestBody(body []byte, maxNormalizedBytes int64) ([]byte, error) {
-	return normalizeLenientJSONRequestBody(body, maxNormalizedBytes, nil)
+	normalized, err := normalizeLenientJSONRequestBody(context.Background(), body, maxNormalizedBytes)
+	return normalized.data, err
 }
 
-// 先扫描计长并取得额度，再一次分配输出，避免控制字符密集时反复扩容的峰值。
-// 无需转义的常见正文只扫描一遍并继续共享原切片。
-func normalizeLenientJSONRequestBody(body []byte, maxNormalizedBytes int64, beforeNormalize func(int) error) ([]byte, error) {
-	return normalizeLenientJSONRequestBodyAllocated(body, maxNormalizedBytes, beforeNormalize, allocateRequestBodyHeap)
-}
-
-func normalizeLenientJSONRequestBodyAllocated(body []byte, maxNormalizedBytes int64, beforeNormalize func(int) error, allocate requestBodyAllocator) ([]byte, error) {
+func normalizeLenientJSONRequestBody(ctx context.Context, body []byte, maxNormalizedBytes int64) (requestBodyBuffer, error) {
+	if err := ctx.Err(); err != nil {
+		return requestBodyBuffer{}, err
+	}
 	if maxNormalizedBytes <= 0 {
 		maxNormalizedBytes = maxDecompressedBodySize
 	}
 
 	body = trimUTF8BOM(body)
+	if len(body) == 0 {
+		return requestBodyBuffer{data: body}, nil
+	}
 	if int64(len(body)) > maxNormalizedBytes {
-		return nil, &http.MaxBytesError{Limit: maxNormalizedBytes}
+		return requestBodyBuffer{}, &http.MaxBytesError{Limit: maxNormalizedBytes}
 	}
 
-	normalizedBytes := int64(len(body))
-	firstControl := -1
+	normalizedSize := int64(len(body))
 	inString := false
 	escaped := false
-	for i, b := range body {
+	for _, b := range body {
 		if inString && isJSONControlByte(b) {
-			if normalizedBytes > maxNormalizedBytes-5 {
-				return nil, &http.MaxBytesError{Limit: maxNormalizedBytes}
+			if maxNormalizedBytes-normalizedSize < 5 {
+				return requestBodyBuffer{}, &http.MaxBytesError{Limit: maxNormalizedBytes}
 			}
-			normalizedBytes += 5
-			if firstControl < 0 {
-				firstControl = i
-			}
+			normalizedSize += 5
 			escaped = false
 			continue
 		}
@@ -367,25 +320,20 @@ func normalizeLenientJSONRequestBodyAllocated(body []byte, maxNormalizedBytes in
 			inString = !inString
 		}
 	}
-	if normalizedBytes > int64(int(^uint(0)>>1)) {
-		return nil, &RequestBodyStorageError{Err: errors.New("normalized request body size overflows")}
+	if err := ctx.Err(); err != nil {
+		return requestBodyBuffer{}, err
 	}
-	if beforeNormalize != nil {
-		if err := beforeNormalize(int(normalizedBytes)); err != nil {
-			return nil, err
-		}
+	if normalizedSize == int64(len(body)) {
+		return requestBodyBuffer{data: body}, nil
 	}
-	if firstControl < 0 {
-		return body, nil
+	if err := reserveRequestBodyMemory(ctx, normalizedSize); err != nil {
+		return requestBodyBuffer{}, err
 	}
-	buffer, err := allocate(int(normalizedBytes))
-	if err != nil {
-		return nil, err
-	}
-	out := buffer[:0]
-	out = append(out, body[:firstControl]...)
-	inString, escaped = true, false
-	for _, b := range body[firstControl:] {
+	// Allocate once after counting expansion, so escaped control bytes cannot
+	// bypass the ingress budget through append's geometric capacity growth.
+	out := make([]byte, 0, int(normalizedSize))
+	inString, escaped = false, false
+	for _, b := range body {
 		if inString && isJSONControlByte(b) {
 			out = appendJSONUnicodeEscape(out, b)
 			escaped = false
@@ -401,7 +349,11 @@ func normalizeLenientJSONRequestBodyAllocated(body []byte, maxNormalizedBytes in
 		}
 		out = append(out, b)
 	}
-	return out, nil
+	if err := ctx.Err(); err != nil {
+		releaseRequestBodyMemory(ctx, normalizedSize)
+		return requestBodyBuffer{}, err
+	}
+	return requestBodyBuffer{data: out, charged: normalizedSize}, nil
 }
 
 func trimUTF8BOM(body []byte) []byte {

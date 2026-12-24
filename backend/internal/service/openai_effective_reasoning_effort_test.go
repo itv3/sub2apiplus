@@ -288,35 +288,36 @@ func TestWSPassthroughUsageMetaCarriesConfigurationUpdateEffortAcrossIncremental
 		"客户端帧是整段重放（无 previous_response_id）：清掉记录，出站帧的 previous_response_id 不算续链")
 }
 
-// 分组 effort 上限、映射与拒绝策略也要作用于 configuration_update，否则用户在窗口中途改档就能绕过上限。
+// 分组 effort 上限、映射与拒绝策略也要作用于当前生效的最后一条 configuration_update，
+// 否则用户在窗口中途改档就能绕过上限；已被后续覆盖的历史 update 不改写以免破坏前缀缓存。
 func TestReasoningEffortPolicyAppliesToConfigurationUpdate(t *testing.T) {
-	body := effBody("medium", effUserMessage, effUpdateXHigh, effUserMessage, effUpdateLow)
+	body := effBody("medium", effUserMessage, effUpdateLow, effUserMessage, effUpdateXHigh)
 
-	// 降级：xhigh 的 update 压到上限 high，低于上限的 low 不动，请求级不变。
+	// 降级：生效的 xhigh update 压到上限 high，历史 low 不动，请求级不变。
 	capped, changed, err := ApplyOpenAIReasoningEffortPolicy(body, "high", nil, ReasoningEffortOverLimitDowngrade)
 	require.NoError(t, err)
 	require.True(t, changed)
-	require.Equal(t, "high", gjson.GetBytes(capped, "input.1.reasoning.effort").String())
-	require.Equal(t, "low", gjson.GetBytes(capped, "input.3.reasoning.effort").String())
+	require.Equal(t, "low", gjson.GetBytes(capped, "input.1.reasoning.effort").String())
+	require.Equal(t, "high", gjson.GetBytes(capped, "input.3.reasoning.effort").String())
 	require.Equal(t, "medium", gjson.GetBytes(capped, "reasoning.effort").String())
-	require.Equal(t, `{"type":"configuration_update","reasoning":{"effort":"high"}}`, gjson.GetBytes(capped, "input.1").Raw)
-	// 压完之后读到的生效 effort 是最后一条（low）。
-	require.Equal(t, "low", effectiveReasoningEffortRaw(capped))
+	require.Equal(t, `{"type":"configuration_update","reasoning":{"effort":"high"}}`, gjson.GetBytes(capped, "input.3").Raw)
+	// 压完之后读到的生效 effort 是最后一条（high）。
+	require.Equal(t, "high", effectiveReasoningEffortRaw(capped))
 
-	// 拒绝：超过上限的 update 直接拒绝。
+	// 拒绝：超过上限的生效 update 直接拒绝。
 	_, _, err = ApplyOpenAIReasoningEffortPolicy(body, "high", nil, ReasoningEffortOverLimitDeny)
 	var overLimit *ReasoningEffortOverLimitError
 	require.ErrorAs(t, err, &overLimit)
 	require.Equal(t, "xhigh", overLimit.Requested)
 
-	// 映射：high→low 作用于 update 项；xhigh 的 update 经 high 再被上限处理。
+	// 映射：xhigh→high 作用于生效的 update 项。
 	mappings := []ReasoningEffortMapping{{From: "xhigh", To: "high"}}
 	mapped, changed, err := ApplyOpenAIReasoningEffortPolicy(body, "", mappings, ReasoningEffortOverLimitDowngrade)
 	require.NoError(t, err)
 	require.True(t, changed)
-	require.Equal(t, "high", gjson.GetBytes(mapped, "input.1.reasoning.effort").String())
+	require.Equal(t, "high", gjson.GetBytes(mapped, "input.3.reasoning.effort").String())
 
-	// 映射到 deny：命中的 update 拒绝请求。
+	// 映射到 deny：命中的生效 update 拒绝请求。
 	_, _, err = ApplyOpenAIReasoningEffortPolicy(body, "", []ReasoningEffortMapping{{From: "xhigh", To: ReasoningEffortMappingDeny}}, "")
 	var denied *ReasoningEffortMappingDeniedError
 	require.ErrorAs(t, err, &denied)

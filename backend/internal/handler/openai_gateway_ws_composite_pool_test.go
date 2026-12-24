@@ -63,8 +63,8 @@ func (r *compositePoolWSAccountRepo) GetByID(_ context.Context, id int64) (*serv
 	return nil, nil
 }
 
-// compositePoolUpstreamCall 是上游收到的一次 HTTP 请求。
-type compositePoolUpstreamCall struct {
+// compositeWSFixtureUpstreamCall 是上游收到的一次 HTTP 请求。
+type compositeWSFixtureUpstreamCall struct {
 	authorization string
 	path          string
 	body          []byte
@@ -75,7 +75,7 @@ type compositePoolUpstreamCall struct {
 type compositePoolUpstream struct {
 	server *httptest.Server
 	mu     sync.Mutex
-	calls  []compositePoolUpstreamCall
+	calls  []compositeWSFixtureUpstreamCall
 	frames [][]byte
 	count  int
 	// longResponseIDs 为真时，HTTP 应答的响应 ID 超过 64 个字符（Command Code 的真实形态）。
@@ -112,7 +112,7 @@ func (u *compositePoolUpstream) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	body, _ := io.ReadAll(r.Body)
 	u.mu.Lock()
-	u.calls = append(u.calls, compositePoolUpstreamCall{authorization: r.Header.Get("Authorization"), path: r.URL.Path, body: body})
+	u.calls = append(u.calls, compositeWSFixtureUpstreamCall{authorization: r.Header.Get("Authorization"), path: r.URL.Path, body: body})
 	u.mu.Unlock()
 
 	n := u.nextResponseNumber()
@@ -156,10 +156,10 @@ func (u *compositePoolUpstream) serveWebSocket(w http.ResponseWriter, r *http.Re
 	}
 }
 
-func (u *compositePoolUpstream) httpCalls() []compositePoolUpstreamCall {
+func (u *compositePoolUpstream) httpCalls() []compositeWSFixtureUpstreamCall {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	return append([]compositePoolUpstreamCall(nil), u.calls...)
+	return append([]compositeWSFixtureUpstreamCall(nil), u.calls...)
 }
 
 func (u *compositePoolUpstream) wsFrames() [][]byte {

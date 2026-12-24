@@ -342,7 +342,9 @@ func TestOpenAIQuotaAttemptBudgetCoversWorkspaceRoutingDiscovery(t *testing.T) {
 	require.NoError(t, err)
 	later := quotaAttemptIdentities(t, upstream.requests[before:])
 	require.Equal(t, []string{
-		officialCodexEndpointWhamUsage, officialCodexEndpointWhamConsumeResetCredit,
+		officialCodexEndpointWhamUsage,
+		officialCodexEndpointWhamResetCredits,
+		officialCodexEndpointWhamConsumeResetCredit,
 	}, quotaAttemptEndpointIDs(later))
 	for _, identity := range later {
 		require.Equal(t, usage.BundleDigest, identity.BundleDigest, "三个 WHAM 入口必须解析出同一 Bundle")

@@ -130,16 +130,20 @@ func TestCompatibleImagesForwardGemini(t *testing.T) {
 
 func TestCompatibleImagesNativeAccountsRejectGeminiBeforeForwarding(t *testing.T) {
 	for _, typ := range []string{AccountTypeOAuth, AccountTypeSetupToken} {
-		for _, mapping := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/mapping=%t", typ, mapping), func(t *testing.T) {
-				model := "gemini-3-pro-image"
-				channelMapped := ""
+		for _, source := range []string{"原请求", "渠道映射", "账号映射", "账号映射到 Grok"} {
+			t.Run(typ+"/"+source, func(t *testing.T) {
+				const geminiModel = "gemini-3-pro-image"
+				model, channelMapped := geminiModel, ""
 				account := &Account{Platform: PlatformOpenAI, Type: typ, Credentials: map[string]any{"access_token": "unused"}}
-				if mapping {
-					// 本分支 OAuth/SetupToken 生图走 Codex 原生 /images/generations，不套用账号级模型映射；
-					// 映射在解析之后引入 Gemini 只可能来自渠道映射。
-					channelMapped = model
+				switch source {
+				case "渠道映射":
+					model, channelMapped = "gpt-image-2", geminiModel
+				case "账号映射":
 					model = "gpt-image-2"
+					account.Credentials["model_mapping"] = map[string]any{model: geminiModel}
+				case "账号映射到 Grok":
+					model = "gpt-image-2"
+					account.Credentials["model_mapping"] = map[string]any{model: "grok-imagine"}
 				}
 				c, _ := gin.CreateTestContext(httptest.NewRecorder())
 				c.Request = httptest.NewRequest(http.MethodPost, openAIImagesGenerationsEndpoint, nil)

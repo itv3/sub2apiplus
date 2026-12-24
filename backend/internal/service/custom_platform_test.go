@@ -55,9 +55,10 @@ func TestCustomPlatformRegistration(t *testing.T) {
 	require.True(t, domain.IsGroupPlatform(PlatformCustom))
 	require.Contains(t, AllowedQuotaPlatforms, PlatformCustom)
 
-	// 加入 Composite 回退顺序末尾。
+	// 加入 Composite 回退顺序（紧邻新增的 ollama_cloud 之前）。
 	order := domain.CompositePrecedencePlatformIDs()
-	require.Equal(t, PlatformCustom, order[len(order)-1])
+	require.Contains(t, order, PlatformCustom)
+	require.Equal(t, []string{PlatformCustom, PlatformOllamaCloud}, order[len(order)-2:])
 	require.Contains(t, matchingPlatforms(PlatformComposite), PlatformCustom)
 	require.True(t, isConcreteRequestPlatform(PlatformCustom))
 }
@@ -318,7 +319,10 @@ func TestCustomForwardSameProtocolGoesToNativeEndpoint(t *testing.T) {
 // previous_response_id 与 conversation；这里走真实 Forward，证明确实经过该归一化。
 func TestStatelessResponsesNormalizationForCustomAndDomestic(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	body := []byte(`{"model":"deepseek-flash","input":"hi","store":true,"previous_response_id":"resp_old","conversation":{"id":"conv_1"},"stream":false}`)
+	// 不携带 conversation（或 conversation 为 null）时强制 store=false 并剥离 previous_response_id；
+	// 携带非 null conversation 时由无状态端点前置校验直接拒绝。
+	body := []byte(`{"model":"deepseek-flash","input":"hi","store":true,"previous_response_id":"resp_old","conversation":null,"stream":false}`)
+	bodyWithConversation := []byte(`{"model":"deepseek-flash","input":"hi","store":true,"previous_response_id":"resp_old","conversation":{"id":"conv_1"},"stream":false}`)
 
 	cases := []struct {
 		name    string
@@ -346,27 +350,40 @@ func TestStatelessResponsesNormalizationForCustomAndDomestic(t *testing.T) {
 			require.False(t, gjson.GetBytes(upstream.lastBody, "previous_response_id").Exists())
 			require.False(t, gjson.GetBytes(upstream.lastBody, "conversation").Exists())
 			require.Equal(t, "hi", gjson.GetBytes(upstream.lastBody, "input").String())
+
+			// 带非 null conversation 时校验函数必须显式报错拒绝。
+			var statelessErr *openAIResponsesStatelessFieldError
+			require.ErrorAs(t, ValidateOpenAIResponsesAccountBody(tc.account, bodyWithConversation), &statelessErr)
+			require.Equal(t, "conversation", statelessErr.field)
 		})
 	}
 }
 
 func TestStatelessNormalizationLeavesNonNativeResponsesAlone(t *testing.T) {
-	body := []byte(`{"model":"m","input":"hi","store":true,"previous_response_id":"resp_old","conversation":"conv_1"}`)
+	body := []byte(`{"model":"m","input":"hi","store":true,"previous_response_id":"resp_old","conversation":null}`)
+	bodyWithConversation := []byte(`{"model":"m","input":"hi","store":true,"previous_response_id":"resp_old","conversation":"conv_1"}`)
 
 	// custom 没填 Responses 地址：不走原生 Responses，归一化不介入。
 	noResponses := customTestAccount(map[string]any{APIProtocolChatCompletions: "http://chat.example/v1"})
 	require.Equal(t, string(body), string(normalizeDeepSeekResponsesRequestBody(noResponses, body)))
+	require.NoError(t, ValidateOpenAIResponsesAccountBody(noResponses, bodyWithConversation))
 
 	// OpenAI 平台 API Key 账号保持原样（有状态续链仍由 OpenAI 自己处理）。
 	openaiAccount := &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"base_url": "https://api.openai.com"}}
 	require.Equal(t, string(body), string(normalizeDeepSeekResponsesRequestBody(openaiAccount, body)))
+	require.NoError(t, ValidateOpenAIResponsesAccountBody(openaiAccount, bodyWithConversation))
 
-	// 填了 Responses 地址的 custom 账号直接调用归一化函数同样生效。
+	// 填了 Responses 地址的 custom 账号直接调用归一化函数同样生效；非 null conversation 显式报错。
 	withResponses := customTestAccount(customFullURLs())
 	out := normalizeDeepSeekResponsesRequestBody(withResponses, body)
 	require.False(t, gjson.GetBytes(out, "store").Bool())
 	require.False(t, gjson.GetBytes(out, "previous_response_id").Exists())
 	require.False(t, gjson.GetBytes(out, "conversation").Exists())
+
+	var statelessErr *openAIResponsesStatelessFieldError
+	_, checkedErr := normalizeDeepSeekResponsesRequestBodyChecked(withResponses, bodyWithConversation)
+	require.ErrorAs(t, checkedErr, &statelessErr)
+	require.Equal(t, "conversation", statelessErr.field)
 }
 
 // ---------- Composite 模型列表聚合 ----------
@@ -441,33 +458,36 @@ func TestCustomInheritsOllamaCloudUsageWhitelist(t *testing.T) {
 
 func TestOllamaCloudHooksJudgeByOutboundAddress(t *testing.T) {
 	// custom：出站地址是 Ollama Cloud 才生效，无需「强制 Chat Completions」开关。
-	require.True(t, isOllamaCloudRawChatCompletionsAccount(customOllamaAccount()))
+	require.True(t, rawChatCompletionsReasoningCompatEnabled(customOllamaAccount(), "gpt-oss"))
 	notOllama := customTestAccount(customFullURLs())
-	require.False(t, isOllamaCloudRawChatCompletionsAccount(notOllama))
+	require.False(t, rawChatCompletionsReasoningCompatEnabled(notOllama, "gpt-oss"))
 
 	// reasoning 归一化：assistant 历史里的 reasoning_content 补齐为 reasoning。
 	body := []byte(`{"model":"gpt-oss","messages":[{"role":"assistant","content":"x","reasoning_content":"think"}]}`)
-	out := applyOllamaCloudRawChatCompletionsRequest(customOllamaAccount(), body)
+	out := applyRawChatCompletionsReasoningCompatRequest(customOllamaAccount(), "gpt-oss", body)
 	require.Equal(t, "think", gjson.GetBytes(out, "messages.0.reasoning").String())
-	require.Equal(t, string(body), string(applyOllamaCloudRawChatCompletionsRequest(notOllama, body)))
+	require.Equal(t, string(body), string(applyRawChatCompletionsReasoningCompatRequest(notOllama, "gpt-oss", body)))
 
-	// max_tokens 夹紧：非 DeepSeek 模型在 custom 的 Ollama 出站上同样夹紧。
+	// max_tokens 夹紧：出站主机命中 Ollama Cloud 即统一按 cap 夹紧，与模型家族及 responses_mode 无关。
 	big := []byte(`{"model":"gpt-oss:120b","max_tokens":200000}`)
 	require.Equal(t, int64(ollamaCloudDefaultMaxTokensCap), gjson.GetBytes(clampOllamaCloudUpstreamMaxTokens(customOllamaAccount(), big), "max_tokens").Int())
 	require.Equal(t, int64(200000), gjson.GetBytes(clampOllamaCloudUpstreamMaxTokens(notOllama, big), "max_tokens").Int())
 
-	// 既有 OpenAI 平台挂 Ollama 的账号：必须强制 Chat Completions 才算，行为不变。
+	// OpenAI 平台挂 Ollama：出站地址命中 ollama.com 即统一夹紧 max_tokens；
+	// reasoning 归一化仅在 DeepSeek 模型或显式开启 OpenAIChatReasoningContentExtraKey 时生效。
 	openaiOllama := &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"base_url": "https://ollama.com/v1"}}
-	require.False(t, isOllamaCloudRawChatCompletionsAccount(openaiOllama))
-	require.Equal(t, int64(200000), gjson.GetBytes(clampOllamaCloudUpstreamMaxTokens(openaiOllama, big), "max_tokens").Int())
-	openaiOllama.Extra = map[string]any{"openai_responses_mode": "force_chat_completions"}
-	require.True(t, isOllamaCloudRawChatCompletionsAccount(openaiOllama))
+	require.False(t, rawChatCompletionsReasoningCompatEnabled(openaiOllama, "gpt-oss:120b"))
+	require.True(t, rawChatCompletionsReasoningCompatEnabled(openaiOllama, "deepseek-v4-flash"))
+	require.Equal(t, int64(ollamaCloudDefaultMaxTokensCap), gjson.GetBytes(clampOllamaCloudUpstreamMaxTokens(openaiOllama, big), "max_tokens").Int())
+	openaiOllama.Extra = map[string]any{OpenAIChatReasoningContentExtraKey: true}
+	require.True(t, rawChatCompletionsReasoningCompatEnabled(openaiOllama, "gpt-oss:120b"))
 	require.Equal(t, int64(ollamaCloudDefaultMaxTokensCap), gjson.GetBytes(clampOllamaCloudUpstreamMaxTokens(openaiOllama, big), "max_tokens").Int())
 
-	// 其它平台挂 Ollama 的行为不变：DeepSeek 模型夹紧，非 DeepSeek 模型不夹紧。
+	// 其它平台挂 Ollama：出站地址命中 ollama.com 同样统一夹紧 max_tokens；非 DeepSeek 模型不开启 reasoning 归一化。
 	zhipu := &Account{Platform: PlatformZhipu, Type: AccountTypeAPIKey, Credentials: map[string]any{"base_url": "https://ollama.com/v1"}}
-	require.False(t, isOllamaCloudRawChatCompletionsAccount(zhipu))
-	require.Equal(t, int64(200000), gjson.GetBytes(clampOllamaCloudUpstreamMaxTokens(zhipu, big), "max_tokens").Int())
+	require.False(t, rawChatCompletionsReasoningCompatEnabled(zhipu, "gpt-oss:120b"))
+	require.True(t, rawChatCompletionsReasoningCompatEnabled(zhipu, "deepseek-v4-flash"))
+	require.Equal(t, int64(ollamaCloudDefaultMaxTokensCap), gjson.GetBytes(clampOllamaCloudUpstreamMaxTokens(zhipu, big), "max_tokens").Int())
 }
 
 // ---------- 各类「允许平台」白名单 ----------

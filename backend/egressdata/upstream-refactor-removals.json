@@ -1,5 +1,87 @@
 {
   "schema_version": 3,
   "bootstrap_commit": "38a9929eac35a39c86de2f27de8f7a805d7dae52",
-  "receipts": []
+  "receipts": [
+    {
+      "candidate": {
+        "scan_candidate_id": "github.com/Wei-Shaw/sub2api/internal/service.*GeminiMessagesCompatService.forwardClaudeBodyAsChatCompletions@backend/internal/service/gemini_chat_completions_compat_service.go#facade_http_upstream_do#1",
+        "file": "backend/internal/service/gemini_chat_completions_compat_service.go",
+        "func": "*GeminiMessagesCompatService.forwardClaudeBodyAsChatCompletions",
+        "package": "github.com/Wei-Shaw/sub2api/internal/service",
+        "callee": "(github.com/Wei-Shaw/sub2api/internal/service.HTTPUpstream).Do",
+        "receiver": "github.com/Wei-Shaw/sub2api/internal/service.HTTPUpstream",
+        "sink_kind": "facade_http_upstream_do",
+        "protocol": "http",
+        "sink_type": "facade",
+        "ast_fingerprint": "5d4353cdb3dc",
+        "target_resolution": "unknown",
+        "build_contexts": [
+          "darwin/arm64",
+          "linux/amd64"
+        ],
+        "official_host": false,
+        "runtime_sink_id": "",
+        "purpose": "",
+        "persona": "out-of-scope",
+        "endpoint_evidence": "not_applicable",
+        "routes": null,
+        "is_facade": false,
+        "backend": "-",
+        "target_backend": "-",
+        "enforcement_state": "not_applicable",
+        "owner": "-",
+        "migration_changeset": "-",
+        "expiry_condition": "",
+        "rationale": "Gemini 兼容层",
+        "line_hint": 126
+      },
+      "kind": "out_of_scope_refactored",
+      "source_blob_sha256": "8583662df68103aff37cc61931fcbe94d885ef4b4c83acf4f5d854e090a67e87",
+      "reviewed_by": "Sub2API v0.2.32 上游合并发送面审核",
+      "review_ref": "docs/egress/maintenance/upstream-v0232-scanner-pending-additions-20261223-freeze-successor.json",
+      "rationale": "上游 v0.2.32 将 Gemini 兼容层的 forwardClaudeBodyAsChatCompletions 重构并收口为同文件同发送类型的 forwardClaudeBodyAsOpenAI，均属 out-of-scope 非官方 OAuth 发送点，不承载官方客户端出站。"
+    },
+    {
+      "candidate": {
+        "scan_candidate_id": "github.com/Wei-Shaw/sub2api/internal/service.*UpstreamBillingProbeService.probeLoadedAccount@backend/internal/service/upstream_billing_probe.go#facade_http_upstream_do_tls#1",
+        "file": "backend/internal/service/upstream_billing_probe.go",
+        "func": "*UpstreamBillingProbeService.probeLoadedAccount",
+        "package": "github.com/Wei-Shaw/sub2api/internal/service",
+        "callee": "(github.com/Wei-Shaw/sub2api/internal/service.HTTPUpstream).DoWithTLS",
+        "receiver": "github.com/Wei-Shaw/sub2api/internal/service.HTTPUpstream",
+        "sink_kind": "facade_http_upstream_do_tls",
+        "protocol": "http",
+        "sink_type": "facade",
+        "ast_fingerprint": "976008177702",
+        "target_resolution": "dynamic",
+        "build_contexts": [
+          "darwin/arm64",
+          "linux/amd64"
+        ],
+        "resolved_methods": [
+          "GET"
+        ],
+        "official_host": false,
+        "runtime_sink_id": "",
+        "purpose": "",
+        "persona": "out-of-scope",
+        "endpoint_evidence": "not_applicable",
+        "routes": null,
+        "is_facade": false,
+        "backend": "-",
+        "target_backend": "-",
+        "enforcement_state": "not_applicable",
+        "owner": "-",
+        "migration_changeset": "-",
+        "expiry_condition": "",
+        "rationale": "上游计费与模型探测，目标为账号 base_url",
+        "line_hint": 592
+      },
+      "kind": "out_of_scope_refactored",
+      "source_blob_sha256": "14f3bdc233e0af341364dba61374326aa79da3ed05e6c16f6f6068f6a30c30d2",
+      "reviewed_by": "Sub2API v0.2.32 上游合并发送面审核",
+      "review_ref": "docs/egress/maintenance/upstream-v0232-scanner-pending-additions-20261223-freeze-successor.json",
+      "rationale": "上游 v0.2.32 将上游计费探测的 probeLoadedAccount 重构拆分为同文件同发送类型的 fetchBilling，均属 out-of-scope 账号 base_url 计费探测发送点，不承载官方客户端出站。"
+    }
+  ]
 }

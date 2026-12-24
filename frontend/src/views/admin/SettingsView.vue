@@ -1512,6 +1512,9 @@
                 />
               </div>
 
+              <!-- Exact Email Blacklist -->
+              <RegistrationEmailBlacklistEditor />
+
               <!-- Promo Code -->
               <div
                 class="flex items-center justify-between border-t border-gray-100 pt-4 dark:border-dark-700"
@@ -1600,6 +1603,7 @@
                 </div>
                 <Toggle
                   v-model="form.totp_enabled"
+                  data-testid="totp-toggle"
                   :disabled="!form.totp_encryption_key_configured"
                 />
               </div>
@@ -1675,7 +1679,7 @@
                     {{ t("admin.settings.security.stepUpHint") }}
                   </p>
                 </div>
-                <Toggle v-model="form.step_up_enabled" />
+                <Toggle v-model="form.step_up_enabled" data-testid="step-up-toggle" />
               </div>
 
               <!-- 会话 IP/UA 绑定 -->
@@ -5961,12 +5965,17 @@
                         />
                       </svg>
                       <Select
-                        v-model="provider.type"
+                        :model-value="provider.type"
                         :options="[
                           { value: 'brave', label: 'Brave Search' },
                           { value: 'tavily', label: 'Tavily' },
+                          { value: 'exa', label: 'Exa' },
+                          { value: 'searchapi', label: 'SearchApi' },
                         ]"
                         class="w-36"
+                        @update:model-value="
+                          onWebSearchProviderTypeChange(pIdx, $event)
+                        "
                         @click.stop
                       />
                       <!-- Quota summary (always visible) -->
@@ -6017,13 +6026,13 @@
                       <div class="relative">
                         <input
                           v-model="provider.api_key"
-                          :type="apiKeyVisible[pIdx] ? 'text' : 'password'"
-                          class="input w-full text-sm"
-                          :class="
-                            provider.api_key || provider.api_key_configured
-                              ? 'pr-16'
-                              : ''
+                          :type="
+                            apiKeyVisible[pIdx] && provider.api_key
+                              ? 'text'
+                              : 'password'
                           "
+                          class="input w-full text-sm"
+                          :class="provider.api_key ? 'pr-16' : ''"
                           :placeholder="
                             provider.api_key_configured
                               ? '••••••••'
@@ -6033,7 +6042,7 @@
                           "
                         />
                         <div
-                          v-if="provider.api_key || provider.api_key_configured"
+                          v-if="provider.api_key"
                           class="absolute inset-y-0 right-0 flex items-center pr-1.5"
                         >
                           <button
@@ -8041,8 +8050,8 @@
                           ) || 1
                       "
                       type="number"
-                      step="0.01"
-                      min="0.01"
+                      step="0.000001"
+                      min="0.000001"
                       class="input"
                     />
                     <p class="mt-0.5 text-xs text-gray-400">
@@ -8057,10 +8066,10 @@
                     >
                       {{
                         t("admin.settings.payment.balanceRechargePreview", {
-                          usd: (
+                          usd: formatBalanceRechargeMultiplier(
                             Number(form.payment_balance_recharge_multiplier) ||
-                            1
-                          ).toFixed(2),
+                              1,
+                          ),
                         })
                       }}
                     </p>
@@ -8867,8 +8876,8 @@
           <BackupSettings />
         </div>
 
-        <!-- Save Button -->
-        <div v-show="activeTab !== 'backup'" class="flex justify-end">
+        <!-- Save dock — sticky so long tabs never require scrolling to the end -->
+        <div v-show="activeTab !== 'backup'" class="settings-save-dock">
           <button
             type="submit"
             :disabled="saving || loadFailed"
@@ -9006,6 +9015,7 @@ import {
   type RechargeBonusMode,
   type RechargeBonusTierDraft,
 } from "@/utils/rechargeBonus";
+import RegistrationEmailBlacklistEditor from "@/components/admin/settings/RegistrationEmailBlacklistEditor.vue";
 import OpenAIFastPolicyUserSelector from "@/views/admin/settings/OpenAIFastPolicyUserSelector.vue";
 import { useClipboard } from "@/composables/useClipboard";
 import {
@@ -9018,6 +9028,7 @@ import AdminAccessKeysSettings from "@/components/admin/settings/AdminAccessKeys
 import TotpStepUpDialog from "@/components/auth/TotpStepUpDialog.vue";
 import { affiliatesAPI, type AffiliateAdminEntry, type SimpleUser as AffiliateSimpleUser } from "@/api/admin/affiliates";
 import { extractApiErrorMessage, extractI18nErrorMessage } from "@/utils/apiError";
+import { formatBalanceRechargeMultiplier } from "@/utils/rechargeBonus";
 import { useAppStore } from "@/stores";
 import { useAdminSettingsStore } from "@/stores/adminSettings";
 import { normalizeVisibleMethod } from "@/components/payment/paymentFlow";
@@ -10272,10 +10283,62 @@ const webSearchConfig = reactive<WebSearchEmulationConfig>({
 
 const expandedProviders = reactive<Record<number, boolean>>({});
 const apiKeyVisible = reactive<Record<number, boolean>>({});
+const webSearchLoaded = ref(false);
+const webSearchDirty = ref(false);
+let applyingWebSearchServerState = false;
 const wsTestQuery = ref("");
 const wsTestLoading = ref(false);
 const wsTestResult = ref<WebSearchTestResult | null>(null);
 const wsTestDialogOpen = ref(false);
+
+// 仅在用户实际编辑搜索配置时标记脏状态，避免未加载或未改动时随全局保存盲目覆盖服务端配置
+watch(
+  webSearchConfig,
+  () => {
+    if (!applyingWebSearchServerState) {
+      webSearchDirty.value = true;
+    }
+  },
+  { deep: true, flush: "sync" },
+);
+
+function clearWebSearchApiKeyVisibility() {
+  Object.keys(apiKeyVisible).forEach((k) => delete apiKeyVisible[Number(k)]);
+}
+
+function applyWebSearchConfigFromServer(
+  resp?: WebSearchEmulationConfig | null,
+) {
+  applyingWebSearchServerState = true;
+  try {
+    webSearchConfig.enabled = resp?.enabled || false;
+    webSearchConfig.providers = (resp?.providers || []).map((p) => ({
+      ...p,
+      api_key: "",
+    }));
+    clearWebSearchApiKeyVisibility();
+    webSearchLoaded.value = true;
+    webSearchDirty.value = false;
+  } finally {
+    applyingWebSearchServerState = false;
+  }
+}
+
+function onWebSearchProviderTypeChange(
+  idx: number,
+  nextValue: string | number | boolean | null,
+) {
+  const provider = webSearchConfig.providers[idx];
+  if (!provider || typeof nextValue !== "string" || !nextValue) return;
+  if (provider.type === nextValue) return;
+  // 切换供应商类型时清空原行的密钥与用量状态，防止跨供应商串值
+  provider.type = nextValue as WebSearchProviderConfig["type"];
+  provider.api_key = "";
+  provider.api_key_configured = false;
+  provider.quota_used = 0;
+  apiKeyVisible[idx] = false;
+  webSearchDirty.value = true;
+}
 
 function openTestDialog() {
   wsTestResult.value = null;
@@ -10394,21 +10457,27 @@ async function loadWebSearchConfig() {
       adminAPI.settings.getWebSearchEmulationConfig(),
       adminAPI.proxies.list().catch(() => ({ items: [] as Proxy[] })),
     ]);
-    if (resp) {
-      webSearchConfig.enabled = resp.enabled || false;
-      webSearchConfig.providers = resp.providers || [];
-    }
+    applyWebSearchConfigFromServer(resp);
     webSearchProxies.value = proxiesResp.items || [];
   } catch (err: unknown) {
     // 404 is expected when config hasn't been created yet; show error for other failures
     const status = (err as { status?: number })?.status;
-    if (status !== 404 && status !== undefined) {
+    if (status === 404) {
+      applyWebSearchConfigFromServer({ enabled: false, providers: [] });
+      return;
+    }
+    webSearchLoaded.value = false;
+    webSearchDirty.value = false;
+    if (status !== undefined) {
       appStore.showError(extractApiErrorMessage(err, t("common.error")));
     }
   }
 }
 
 async function saveWebSearchConfig(): Promise<boolean> {
+  if (!webSearchLoaded.value || !webSearchDirty.value) {
+    return true;
+  }
   try {
     for (const p of webSearchConfig.providers) {
       const raw = p.quota_limit;
@@ -10425,10 +10494,26 @@ async function saveWebSearchConfig(): Promise<boolean> {
         quota_limit: Number(p.quota_limit) > 0 ? Number(p.quota_limit) : null,
       }),
     );
-    await adminAPI.settings.updateWebSearchEmulationConfig({
+    const saved = await adminAPI.settings.updateWebSearchEmulationConfig({
       enabled: webSearchConfig.enabled,
       providers,
     });
+    if (saved) {
+      applyWebSearchConfigFromServer(saved);
+    } else {
+      applyingWebSearchServerState = true;
+      try {
+        webSearchConfig.providers = webSearchConfig.providers.map((p) => ({
+          ...p,
+          api_key_configured: Boolean(p.api_key || p.api_key_configured),
+          api_key: "",
+        }));
+        clearWebSearchApiKeyVisibility();
+        webSearchDirty.value = false;
+      } finally {
+        applyingWebSearchServerState = false;
+      }
+    }
     return true;
   } catch (err: unknown) {
     appStore.showError(extractApiErrorMessage(err, t("common.error")));
@@ -11018,6 +11103,22 @@ const claudeSyncedVersionLabel = computed(() => {
   });
 });
 
+// Other tabs can save this form too. Only send a security switch if the
+// operator changed it since the last successful load or save in this view.
+const securitySwitchKeys = [
+  "totp_enabled",
+  "passkey_enabled",
+  "session_binding_enabled",
+  "step_up_enabled",
+] as const;
+const savedSecuritySwitches = new Map<(typeof securitySwitchKeys)[number], boolean>();
+
+function rememberSecuritySwitches() {
+  for (const key of securitySwitchKeys) {
+    savedSecuritySwitches.set(key, form[key]);
+  }
+}
+
 async function loadSettings() {
   loading.value = true;
   loadFailed.value = false;
@@ -11193,6 +11294,8 @@ async function loadSettings() {
         }));
       openaiFastPolicyLoaded.value = true;
     }
+
+    rememberSecuritySwitches();
 
     // Load web search emulation config separately
     await loadWebSearchConfig();
@@ -11463,10 +11566,6 @@ async function saveSettings() {
       promo_code_enabled: form.promo_code_enabled,
       invitation_code_enabled: form.invitation_code_enabled,
       password_reset_enabled: form.password_reset_enabled,
-      totp_enabled: form.totp_enabled,
-      passkey_enabled: form.passkey_enabled,
-      session_binding_enabled: form.session_binding_enabled,
-      step_up_enabled: form.step_up_enabled,
       // 清空数字框时 v-model.number 会得到空串，后端 int 字段解析空串会 400 拒绝整次保存；
       // 空/非法值回退默认 180（与后端 parseAuditLogRetentionDays("") 语义一致，0 仍表示永久保留）。
       audit_log_retention_days: Number.isFinite(form.audit_log_retention_days)
@@ -11818,6 +11917,12 @@ async function saveSettings() {
     );
     appendAuthSourceDefaultsToUpdateRequest(payload, authSourceDefaults);
 
+    for (const [key, saved] of savedSecuritySwitches) {
+      if (form[key] !== saved) {
+        payload[key] = form[key];
+      }
+    }
+
     const updated = await settingsStepUp.run(() =>
       adminAPI.settings.updateSettings(payload),
     );
@@ -11827,6 +11932,7 @@ async function saveSettings() {
         (form as Record<string, unknown>)[key] = value;
       }
     }
+    rememberSecuritySwitches();
     if (updated.openai_oauth_scheduling_rate_multiplier === null) {
       form.openai_oauth_scheduling_rate_multiplier = null;
     }
@@ -13383,6 +13489,14 @@ watch(
 .settings-tab-label {
   @apply min-w-0 overflow-hidden text-ellipsis whitespace-nowrap leading-none;
 }
+
+/* ============ 系统设置 保存浮标 ============ */
+.settings-save-dock {
+  @apply sticky bottom-3 z-20 ml-auto flex w-fit items-center rounded-full border border-white/80 bg-white/90 p-1.5 backdrop-blur-xl;
+  box-shadow:
+    0 10px 26px rgb(15 23 42 / 0.12),
+    0 1px 0 rgb(255 255 255 / 0.9) inset;
+}
 </style>
 
 <style>
@@ -13405,5 +13519,13 @@ watch(
   box-shadow:
     0 12px 26px rgb(0 0 0 / 0.22),
     0 1px 0 rgb(255 255 255 / 0.08) inset;
+}
+
+.dark .settings-save-dock {
+  border-color: rgb(51 65 85 / 0.65);
+  background: rgb(15 23 42 / 0.86);
+  box-shadow:
+    0 14px 32px rgb(0 0 0 / 0.34),
+    0 1px 0 rgb(255 255 255 / 0.06) inset;
 }
 </style>

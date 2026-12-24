@@ -43,14 +43,16 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v6
         with:
-          node-version: '20'
+          node-version: '24'
           cache: 'pnpm'
           cache-dependency-path: frontend/pnpm-lock.yaml
 
       - name: Update VERSION file
+        env:
+          DISPATCH_TAG: ${{ github.event.inputs.tag }}
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            VERSION=${{ github.event.inputs.tag }}
+            VERSION="$DISPATCH_TAG"
             VERSION=${VERSION#v}
           else
             VERSION=${GITHUB_REF#refs/tags/v}
@@ -75,7 +77,7 @@ jobs:
 
       - name: Verify Go version
         run: |
-          go version | grep -q 'go1.27.3'
+          test "$(go env GOVERSION)" = "go$(awk '$1 == "go" {print $2; exit}' backend/go.mod)"
 
       # Docker setup for GoReleaser
       - name: Set up QEMU
@@ -107,9 +109,11 @@ jobs:
 
       - name: Get tag message
         id: tag_message
+        env:
+          DISPATCH_TAG: ${{ github.event.inputs.tag }}
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG_NAME=${{ github.event.inputs.tag }}
+            TAG_NAME="$DISPATCH_TAG"
           else
             TAG_NAME=${GITHUB_REF#refs/tags/}
           fi
@@ -162,6 +166,8 @@ jobs:
       - name: Send Telegram Notification
         if: ${{ env.SIMPLE_RELEASE != 'true' }}
         env:
+          DISPATCH_TAG: ${{ github.event.inputs.tag }}
+          TAG_MESSAGE: ${{ steps.tag_message.outputs.message }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -174,7 +180,7 @@ jobs:
           fi
 
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG_NAME=${{ github.event.inputs.tag }}
+            TAG_NAME="$DISPATCH_TAG"
           else
             TAG_NAME=${GITHUB_REF#refs/tags/}
           fi
@@ -183,7 +189,6 @@ jobs:
           GHCR_IMAGE="ghcr.io/${REPO,,}"  # ${,,} converts to lowercase
 
           # 获取 tag message 内容并转义 Markdown 特殊字符
-          TAG_MESSAGE='${{ steps.tag_message.outputs.message }}'
           TAG_MESSAGE=$(echo "$TAG_MESSAGE" | sed 's/\([_*`\[]\)/\\\1/g')
 
           # 限制消息长度（Telegram 消息限制 4096 字符，预留空间给头尾固定内容）

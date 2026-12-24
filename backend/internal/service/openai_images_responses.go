@@ -1,10 +1,10 @@
 package service
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -302,6 +302,11 @@ func buildOpenAIImagesStreamCompletedPayload(
 		payload, _ = sjson.SetBytes(payload, "model", img.Model)
 	}
 	if len(usageRaw) > 0 && gjson.ValidBytes(usageRaw) {
+		// Upstream JSON may be pretty-printed; a newline would split the SSE data line.
+		var compact bytes.Buffer
+		if json.Compact(&compact, usageRaw) == nil {
+			usageRaw = compact.Bytes()
+		}
 		payload, _ = sjson.SetRawBytes(payload, "usage", usageRaw)
 	}
 	return payload
@@ -321,6 +326,10 @@ func openAIImageOutputMIMEType(outputFormat string) string {
 		return "image/jpeg"
 	case "webp":
 		return "image/webp"
+	case "gif":
+		return "image/gif"
+	case "svg":
+		return "image/svg+xml"
 	default:
 		return "image/png"
 	}
@@ -363,6 +372,9 @@ func buildOpenAIImagesResponsesRequest(parsed *OpenAIImagesRequest, toolModel st
 	if parsed == nil {
 		return nil, fmt.Errorf("parsed images request is required")
 	}
+	if parsed.MarkupImageURL != "" || parsed.MarkupUpload != nil || parsed.SVG != nil || parsed.FrameCount != nil || parsed.FrameDurationMS != nil {
+		return nil, fmt.Errorf("markup, SVG author options and GIF frame controls require the native Images endpoint")
+	}
 	prompt := strings.TrimSpace(parsed.Prompt)
 	if prompt == "" {
 		return nil, fmt.Errorf("prompt is required")
@@ -392,17 +404,20 @@ func buildOpenAIImagesResponsesRequest(parsed *OpenAIImagesRequest, toolModel st
 	req, _ = sjson.SetBytes(req, "model", openAIImagesResponsesMainModelValue())
 	req, _ = sjson.SetBytes(req, "instructions", openAIImagesVerbatimPromptInstructions)
 
-	input := []byte(`[{"type":"message","role":"user","content":[{"type":"input_text","text":""}]}]`)
-	input, _ = sjson.SetBytes(input, "0.content.0.text", prompt)
-	for index, imageURL := range inputImages {
-		part := []byte(`{"type":"input_image","image_url":""}`)
-		part, _ = sjson.SetBytes(part, "image_url", imageURL)
-		input, _ = sjson.SetRawBytes(input, fmt.Sprintf("0.content.%d", index+1), part)
+	var inputBuf bytes.Buffer
+	_, _ = inputBuf.WriteString(`[{"type":"message","role":"user","content":[{"type":"input_text","text":`)
+	_, _ = inputBuf.Write(appendSJSONString(nil, prompt))
+	_ = inputBuf.WriteByte('}')
+	for _, imageURL := range inputImages {
+		_, _ = inputBuf.WriteString(`,{"type":"input_image","image_url":`)
+		_, _ = inputBuf.Write(appendSJSONString(nil, imageURL))
+		_ = inputBuf.WriteByte('}')
 	}
-	req, _ = sjson.SetRawBytes(req, "input", input)
+	_, _ = inputBuf.WriteString(`]}]`)
+	req, _ = sjson.SetRawBytes(req, "input", inputBuf.Bytes())
 
 	action := "generate"
-	if parsed.IsEdits() {
+	if parsed.IsEdits() || len(inputImages) > 0 {
 		action = "edit"
 	}
 	tool := []byte(`{"type":"image_generation","action":"","model":""}`)
@@ -418,6 +433,7 @@ func buildOpenAIImagesResponsesRequest(parsed *OpenAIImagesRequest, toolModel st
 	}{
 		{path: "size", value: parsed.Size},
 		{path: "quality", value: parsed.Quality},
+		{path: "complexity", value: parsed.Complexity},
 		{path: "background", value: parsed.Background},
 		{path: "output_format", value: parsed.OutputFormat},
 		{path: "moderation", value: parsed.Moderation},
@@ -487,8 +503,8 @@ func buildOpenAICodexImagesRequestBody(
 	if parsed == nil {
 		return nil, fmt.Errorf("parsed images request is required")
 	}
-	prompt := strings.TrimSpace(parsed.Prompt)
-	if prompt == "" {
+	prompt := parsed.Prompt
+	if strings.TrimSpace(prompt) == "" {
 		return nil, fmt.Errorf("prompt is required")
 	}
 	model = strings.TrimSpace(model)
@@ -588,7 +604,7 @@ func openAICodexImagesAllowFileID(mode string) bool {
 // buildUpstreamRequest。
 func (s *OpenAIGatewayService) buildOpenAICodexImagesRequest(
 	ctx context.Context,
-	account *Account,
+	account, credentialAccount *Account,
 	body []byte,
 	token string,
 	endpoint officialCodexEndpointProfile,
@@ -612,7 +628,7 @@ func (s *OpenAIGatewayService) buildOpenAICodexImagesRequest(
 	req.Host = endpoint.Host
 	resetOfficialEgressRequestBody(req, body)
 
-	authHeaders, err := s.buildOpenAIAuthenticationHeaders(ctx, account, token)
+	authHeaders, err := s.buildOpenAIAuthenticationHeaders(ctx, credentialAccount, token)
 	if err != nil {
 		return nil, fmt.Errorf("build openai authentication headers: %w", err)
 	}
@@ -621,9 +637,7 @@ func (s *OpenAIGatewayService) buildOpenAICodexImagesRequest(
 			req.Header.Add(key, value)
 		}
 	}
-	if err := resolveAndSetOpenAIChatGPTAccountHeaders(ctx, s.accountRepo, req.Header, account); err != nil {
-		return nil, fmt.Errorf("resolve chatgpt account headers: %w", err)
-	}
+	setOpenAIChatGPTAccountHeaders(req.Header, credentialAccount)
 	req.Header.Set("Content-Type", endpoint.ContentType)
 	req.Header.Set("Accept", endpoint.Accept)
 	// OAuth 的账号覆写当前为 no-op；仍保留调用顺序，再由画像闭包作最终决定。
@@ -689,8 +703,19 @@ func collectOpenAICodexImagesResponse(
 	if raw := root.Get("usage"); raw.Exists() && raw.IsObject() {
 		usageRaw = []byte(raw.Raw)
 	}
-	usage, _ := extractOpenAIUsageFromJSONBytes(body)
+	// 原生图片响应单独解析图片输出、缓存和独立工具用量；已有包装用量仍沿用原解析。
+	usage, ok := codexDirectImagesUsage(body)
+	if !ok {
+		usage, _ = extractOpenAIUsageFromJSONBytes(body)
+	}
 	return results, createdAt, usageRaw, meta, usage, nil
+}
+
+// 计费证据只采信原生响应显式声明的模型，不采信为呈现补入的请求模型。
+func observeCodexNativeImagesResponseModel(c *gin.Context, body []byte) {
+	if observer := upstreamResponseModelObserverFromContext(c); observer != nil {
+		observer.Observe(firstValidTrimmedGJSONString(body, "model"), true)
+	}
 }
 
 func (s *OpenAIGatewayService) handleOpenAICodexImagesNonStreamingResponse(
@@ -710,6 +735,7 @@ func (s *OpenAIGatewayService) handleOpenAICodexImagesNonStreamingResponse(
 	if err != nil {
 		return OpenAIUsage{}, 0, nil, err
 	}
+	observeCodexNativeImagesResponseModel(c, body)
 	responseBody, err := buildOpenAIImagesAPIResponse(results, createdAt, usageRaw, meta, responseFormat)
 	if err != nil {
 		return OpenAIUsage{}, 0, nil, err
@@ -738,6 +764,7 @@ func (s *OpenAIGatewayService) handleOpenAICodexImagesStreamingResponse(
 	if err != nil {
 		return OpenAIUsage{}, 0, nil, nil, err
 	}
+	observeCodexNativeImagesResponseModel(c, body)
 	responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	c.Header("Content-Type", "text/event-stream")
 	c.Header("Cache-Control", "no-cache")
@@ -750,8 +777,13 @@ func (s *OpenAIGatewayService) handleOpenAICodexImagesStreamingResponse(
 	firstTokenMs := int(time.Since(startTime).Milliseconds())
 	eventName := streamPrefix + ".completed"
 	emitted := 0
-	for _, result := range results {
-		payload := buildOpenAIImagesStreamCompletedPayload(eventName, result, responseFormat, createdAt, usageRaw)
+	for i, result := range results {
+		// 用量属于整次请求，只在最后一张的完成事件携带，避免客户端重复累计。
+		var eventUsage []byte
+		if i == len(results)-1 {
+			eventUsage = usageRaw
+		}
+		payload := buildOpenAIImagesStreamCompletedPayload(eventName, result, responseFormat, createdAt, eventUsage)
 		if err := s.writeOpenAIImagesStreamEvent(c, flusher, eventName, payload); err != nil {
 			// 上游 unary JSON 已完整读取并解析；即使客户端在下游 SSE 写入时断开，
 			// 生成量与 usage 仍必须完整返回给计费链路，且不得换账号重复生成。
@@ -1289,17 +1321,17 @@ func (s *OpenAIGatewayService) handleOpenAIImagesErrorResponse(
 		return nil, upErr
 	}
 
-	// 主控不可用不代表图片模型配额耗尽，直接透传，避免误冷却整个图片账号池。
-	if account.IsOpenAIOAuthLike() && isOpenAIImagesMainModelError(resp.StatusCode, body) {
-		upErr := openAIImagesUpstreamErrorFromHTTP(resp.StatusCode, resp.Header, body)
-		writeOpenAIImagesUpstreamErrorResponse(c, upErr)
-		return nil, upErr
-	}
-	// Track rate limits / decide whether to disable the account (secondary failover).
 	var modelForCooldown string
 	if len(requestedModel) > 0 {
 		modelForCooldown = strings.TrimSpace(requestedModel[0])
 	}
+	// 主控不可用不代表图片模型配额耗尽，直接透传，避免误冷却整个图片账号池。
+	if account.IsOpenAIOAuthLike() && isOpenAIImagesMainModelError(resp.StatusCode, body, modelForCooldown) {
+		upErr := openAIImagesUpstreamErrorFromHTTP(resp.StatusCode, resp.Header, body)
+		writeOpenAIImagesUpstreamErrorResponse(c, upErr)
+		return nil, upErr
+	}
+	// 按实际发送模型处理限流和账号换号。
 	shouldDisable := s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body, modelForCooldown)
 	failoverErr := s.newOpenAIAccountFailoverError(
 		account,
@@ -1479,6 +1511,17 @@ func (s *OpenAIGatewayService) tryWriteOpenAIImagesStreamEvent(
 	return true
 }
 
+func (s *OpenAIGatewayService) tryWriteOpenAIImagesStreamLimitError(c *gin.Context, flusher http.Flusher, clientDisconnected *bool, lastWriteAt *time.Time) {
+	if c.Request != nil && c.Request.Context().Err() != nil {
+		return
+	}
+	payload := buildOpenAIImagesStreamErrorBodyFromUpstream(&OpenAIImagesUpstreamError{
+		Code:    "response_too_large",
+		Message: "upstream image stream exceeded transport limits",
+	})
+	s.tryWriteOpenAIImagesStreamEvent(c, flusher, clientDisconnected, lastWriteAt, "error", payload)
+}
+
 func (s *OpenAIGatewayService) parseOpenAIImagesSSEUsageBytes(data []byte, usage *OpenAIUsage) {
 	s.parseSSEUsageBytes(data, usage)
 	if usage == nil || !gjson.ValidBytes(data) || gjson.GetBytes(data, "type").String() != "response.completed" {
@@ -1506,6 +1549,24 @@ func openAIImagesToolUsageFromGJSON(value gjson.Result) (OpenAIUsage, bool) {
 		OutputTokens:      outputTokens,
 		ImageOutputTokens: imageOutputTokens,
 	}, true
+}
+
+// codexImagesReportedTokenCount 仅在原生图片响应中把 JSON 数值负零识别为明确的零。
+// 不使用浮点近似，以免把非零的微小负数误认成零。
+func codexImagesReportedTokenCount(value gjson.Result) (int, bool) {
+	if value.Type == gjson.Number && strings.HasPrefix(value.Raw, "-") && len(value.Raw) <= 64 {
+		magnitude := value.Raw[1:]
+		mantissa := magnitude
+		if i := strings.IndexAny(mantissa, "eE"); i >= 0 {
+			mantissa = mantissa[:i]
+		}
+		if mantissa != "" && strings.Trim(mantissa, "0.") == "" {
+			n, ok := boundedJSONNonNegativeInt(gjson.Parse(magnitude))
+			return 0, ok && n == 0
+		}
+		return 0, false
+	}
+	return boundedJSONNonNegativeInt(value)
 }
 
 // boundedJSONNonNegativeInt parses integral JSON exponent notation without
@@ -1939,9 +2000,14 @@ func (s *OpenAIGatewayService) handleOpenAIImagesOAuthStreamingResponse(
 	streamInterval := s.openAIImageStreamDataInterval()
 	keepaliveInterval := s.openAIImageStreamKeepaliveInterval()
 	if streamInterval <= 0 && keepaliveInterval <= 0 {
-		reader := bufio.NewReader(resp.Body)
+		reader := newBoundedSSELineReader(resp.Body, s.cfg)
 		for {
-			line, err := reader.ReadBytes('\n')
+			line, err := reader.ReadLine()
+			if errors.Is(err, errSSETransportLimit) {
+				s.tryWriteOpenAIImagesStreamLimitError(c, flusher, &clientDisconnected, &lastDownstreamWriteAt)
+				_ = resp.Body.Close()
+				return usage, imageCount, imageOutputSizes, firstTokenMs, err
+			}
 			done, processErr := processLine(line)
 			if processErr != nil {
 				return usage, imageCount, imageOutputSizes, firstTokenMs, processErr
@@ -1981,11 +2047,16 @@ func (s *OpenAIGatewayService) handleOpenAIImagesOAuthStreamingResponse(
 	}
 	events := make(chan readEvent, 16)
 	done := make(chan struct{})
+	queueBudget := newSSEQueueBudget(s.cfg)
 	sendEvent := func(ev readEvent) bool {
+		if !queueBudget.acquire(len(ev.line), done) {
+			return false
+		}
 		select {
 		case events <- ev:
 			return true
 		case <-done:
+			queueBudget.release(len(ev.line))
 			return false
 		}
 	}
@@ -1993,9 +2064,9 @@ func (s *OpenAIGatewayService) handleOpenAIImagesOAuthStreamingResponse(
 	atomic.StoreInt64(&lastReadAt, time.Now().UnixNano())
 	go func() {
 		defer close(events)
-		reader := bufio.NewReader(resp.Body)
+		reader := newBoundedSSELineReader(resp.Body, s.cfg)
 		for {
-			line, err := reader.ReadBytes('\n')
+			line, err := reader.ReadLine()
 			if len(line) > 0 {
 				atomic.StoreInt64(&lastReadAt, time.Now().UnixNano())
 			}
@@ -2036,6 +2107,9 @@ func (s *OpenAIGatewayService) handleOpenAIImagesOAuthStreamingResponse(
 	for {
 		select {
 		case ev, ok := <-events:
+			if ok {
+				queueBudget.release(len(ev.line))
+			}
 			if !ok {
 				if done, processErr := flushData(); processErr != nil {
 					return usage, imageCount, imageOutputSizes, firstTokenMs, processErr
@@ -2048,6 +2122,11 @@ func (s *OpenAIGatewayService) handleOpenAIImagesOAuthStreamingResponse(
 				return usage, imageCount, imageOutputSizes, firstTokenMs, nil
 			}
 			if ev.err != nil {
+				if errors.Is(ev.err, errSSETransportLimit) {
+					s.tryWriteOpenAIImagesStreamLimitError(c, flusher, &clientDisconnected, &lastDownstreamWriteAt)
+					_ = resp.Body.Close()
+					return usage, imageCount, imageOutputSizes, firstTokenMs, ev.err
+				}
 				if done, processErr := flushData(); processErr != nil {
 					return usage, imageCount, imageOutputSizes, firstTokenMs, processErr
 				} else if done {
@@ -2098,6 +2177,15 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 	parsed *OpenAIImagesRequest,
 	channelMappedModel string,
 ) (*OpenAIForwardResult, error) {
+	// 发送前保留最终校验，防止不经过 HTTP 选号的调用发出不受支持的选项。
+	if option := parsed.managedUnsupportedOption(); option != "" {
+		rejection := &OpenAIImagesUpstreamError{
+			StatusCode: http.StatusBadRequest, ErrorType: "invalid_request_error", Param: option,
+			Message: fmt.Sprintf("%s is not supported for this Images account", option),
+		}
+		writeOpenAIImagesUpstreamErrorResponse(c, rejection)
+		return nil, rejection
+	}
 	startTime := time.Now()
 	requestModel := strings.TrimSpace(parsed.Model)
 	if mapped := strings.TrimSpace(channelMappedModel); mapped != "" {
@@ -2106,8 +2194,20 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 	if requestModel == "" {
 		requestModel = "gpt-image-2"
 	}
-	if err := validateOpenAIImagesModel(requestModel); err != nil {
-		return nil, err
+	if !IsGPTImageGenerationModel(requestModel) {
+		return nil, fmt.Errorf("images endpoint requires an image model in the Codex GPT family, got %q", requestModel)
+	}
+	upstreamModel := openAIImagesAccountUpstreamModel(account, requestModel)
+	// 独立图片计费默认按实际发送模型，渠道 requested/channel_mapped 规则仍可覆盖。
+	billingModel := ""
+	if upstreamModel != requestModel {
+		billingModel = upstreamModel
+	}
+	if !IsGPTImageGenerationModel(upstreamModel) {
+		return nil, fmt.Errorf("images endpoint requires an image model in the Codex GPT family, got %q", upstreamModel)
+	}
+	if key := getAPIKeyFromContext(c); key != nil && s.isOpenAIImagesUpstreamModelRestricted(ctx, key.GroupID, upstreamModel) {
+		return nil, fmt.Errorf("images upstream model %q is restricted by the channel", upstreamModel)
 	}
 	runtimeState, err := resolveOfficialEgressRuntime(s.officialEgress, s.httpUpstream)
 	if err != nil {
@@ -2115,7 +2215,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 	}
 	releaseMode := string(runtimeState.CodexReleaseMode)
 	beginUpstreamResponseModelObservation(c)
-	SetOpsUpstreamModel(c, requestModel)
+	SetOpsUpstreamModel(c, upstreamModel)
 	uploadParts := make([]string, 0, len(parsed.Uploads))
 	for _, upload := range parsed.Uploads {
 		uploadParts = append(uploadParts, fmt.Sprintf("%s:%d", upload.ContentType, len(upload.Data)))
@@ -2150,15 +2250,51 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 	if err != nil {
 		return nil, fmt.Errorf("bind Codex images official egress sink: %w", err)
 	}
-	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
+	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx, s.openAIImageDrainTimeout())
 	defer releaseUpstreamCtx()
 
-	token, _, err := s.GetAccessToken(upstreamCtx, account)
+	credentialAccount := account
+	invocationAccount := account
+	if account.IsShadow() {
+		if s.accountRepo == nil {
+			return nil, fmt.Errorf("resolve images shadow credentials: account repository unavailable")
+		}
+		credentialAccount, err = resolveCredentialAccount(upstreamCtx, s.accountRepo, account)
+		if err != nil {
+			return nil, err
+		}
+		if !imagesShadowRouteConsistent(account, credentialAccount) {
+			return nil, errOpenAIImagesShadowConsistency
+		}
+		if !credentialAccount.IsCredentialUsableForShadow() {
+			return nil, fmt.Errorf("resolve images shadow credentials: parent account is unavailable")
+		}
+		// 保留影子账号的路由编号、并发和画像作用域；仅把既有母账号授权中的两项事实交给编译器。
+		projection := *account
+		projection.Credentials = map[string]any{
+			"chatgpt_account_id":         credentialAccount.GetChatGPTAccountID(),
+			"chatgpt_account_is_fedramp": credentialAccount.IsChatGPTAccountFedRAMP(),
+		}
+		invocationAccount = &projection
+	}
+	token, _, err := s.GetAccessToken(upstreamCtx, credentialAccount)
 	if err != nil {
 		return nil, err
 	}
 
-	imagesBody, err := buildOpenAICodexImagesRequestBody(parsed, requestModel, releaseMode)
+	if account.IsShadow() {
+		// 缓存命中或刷新后重新核对仓储授权；不能用旧主体拼接无法核实的新授权。
+		current, lookupErr := resolveCredentialAccount(upstreamCtx, s.accountRepo, account)
+		if lookupErr != nil || !imagesShadowRouteConsistent(account, current) || !current.IsCredentialUsableForShadow() ||
+			current.GetChatGPTAccountID() != invocationAccount.GetChatGPTAccountID() ||
+			current.IsChatGPTAccountFedRAMP() != invocationAccount.IsChatGPTAccountFedRAMP() ||
+			strings.TrimSpace(token) == "" || current.GetOpenAIAccessToken() != token {
+			return nil, errOpenAIImagesShadowConsistency
+		}
+		credentialAccount = current
+	}
+
+	imagesBody, err := buildOpenAICodexImagesRequestBody(parsed, upstreamModel, releaseMode)
 	if err != nil {
 		return nil, err
 	}
@@ -2167,7 +2303,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 	if err != nil {
 		return nil, fmt.Errorf("resolve Codex images invocation: %w", err)
 	}
-	upstreamReq, err := s.buildOpenAICodexImagesRequest(upstreamCtx, account, imagesBody, token, endpointProfile, invocationID, releaseMode)
+	upstreamReq, err := s.buildOpenAICodexImagesRequest(upstreamCtx, account, credentialAccount, imagesBody, token, endpointProfile, invocationID, releaseMode)
 	if err != nil {
 		return nil, err
 	}
@@ -2181,7 +2317,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 	invocation, err := newOfficialCodexHTTPInvocation(
 		upstreamCtx,
 		officialCodexHTTPInvocationInput{
-			Runtime: runtimeState, Account: account,
+			Runtime: runtimeState, Account: invocationAccount,
 			SinkID: officialegress.SinkCodexImagesResponses, InvocationID: invocationID,
 			ProxyURL: proxyURL, PolicyID: "changeset3.images.responses",
 			PolicySource: "service.forwardOpenAIImagesOAuth", AttemptBudget: 1,
@@ -2222,6 +2358,10 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 			return s.forwardOpenAIImagesOAuth(markAgentIdentityTaskRecoveryTried(ctx), c, account, parsed, channelMappedModel)
 		}
 		resp.Body = io.NopCloser(bytes.NewReader(respBody))
+		// 主控错误交给图片错误处理器，保留管理员映射及原始结果，不按图片模型不可用换号。
+		if account.IsOpenAIOAuthLike() && isOpenAIImagesMainModelError(resp.StatusCode, respBody, upstreamModel) {
+			return s.handleOpenAIImagesErrorResponse(upstreamCtx, resp, c, account, upstreamModel)
+		}
 		upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(respBody))
 		upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
 		if s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMsg, respBody) {
@@ -2237,7 +2377,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 				Kind:               "failover",
 				Message:            upstreamMsg,
 			})
-			shouldDisable := s.handleFailoverSideEffects(upstreamCtx, resp, account, respBody, requestModel)
+			shouldDisable := s.handleFailoverSideEffects(upstreamCtx, resp, account, respBody, upstreamModel)
 			return nil, s.newOpenAIAccountFailoverError(
 				account,
 				resp.StatusCode,
@@ -2248,7 +2388,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 				!shouldDisable && account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
 			)
 		}
-		return s.handleOpenAIImagesErrorResponse(upstreamCtx, resp, c, account, requestModel)
+		return s.handleOpenAIImagesErrorResponse(upstreamCtx, resp, c, account, upstreamModel)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -2262,7 +2402,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 	// keepalive 心跳字节，避免 failover 第 2 轮起把上一轮心跳残留误判为已写响应。
 	writerSizeBeforeResponse := OpenAIImagesJSONKeepaliveAdjustedWrittenSize(c)
 	if parsed.Stream {
-		usage, imageCount, imageOutputSizes, firstTokenMs, err = s.handleOpenAICodexImagesStreamingResponse(resp, c, startTime, parsed.ResponseFormat, openAIImagesStreamPrefix(parsed), requestModel)
+		usage, imageCount, imageOutputSizes, firstTokenMs, err = s.handleOpenAICodexImagesStreamingResponse(resp, c, startTime, parsed.ResponseFormat, openAIImagesStreamPrefix(parsed), upstreamModel)
 		if err != nil {
 			if imageCount > 0 {
 				return &OpenAIForwardResult{
@@ -2270,7 +2410,8 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 					UpstreamHeaders:               resp.Header,
 					Usage:                         usage,
 					Model:                         requestModel,
-					UpstreamModel:                 requestModel,
+					UpstreamModel:                 upstreamModel,
+					BillingModel:                  billingModel,
 					UpstreamEndpoint:              endpointProfile.Path,
 					UpstreamResponseModel:         observedUpstreamResponseModel(c),
 					UpstreamResponseModelConflict: observedUpstreamResponseModelConflict(c),
@@ -2289,7 +2430,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 				upstreamCtx,
 				c,
 				account,
-				requestModel,
+				upstreamModel,
 				safeUpstreamURL(upstreamReq.URL.String()),
 				resp,
 				writerSizeBeforeResponse,
@@ -2303,7 +2444,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 				upstreamCtx,
 				c,
 				account,
-				requestModel,
+				upstreamModel,
 				safeUpstreamURL(upstreamReq.URL.String()),
 				resp,
 				writerSizeBeforeResponse,
@@ -2317,7 +2458,8 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 		UpstreamHeaders:               resp.Header,
 		Usage:                         usage,
 		Model:                         requestModel,
-		UpstreamModel:                 requestModel,
+		UpstreamModel:                 upstreamModel,
+		BillingModel:                  billingModel,
 		UpstreamEndpoint:              endpointProfile.Path,
 		UpstreamResponseModel:         observedUpstreamResponseModel(c),
 		UpstreamResponseModelConflict: observedUpstreamResponseModelConflict(c),
@@ -2433,7 +2575,7 @@ func (s *OpenAIGatewayService) handleOpenAIImagesOAuthResponseError(
 	if !errors.As(err, &upstreamErr) {
 		return err
 	}
-	if isOpenAIImagesMainModelError(upstreamErr.StatusCode, openAIImagesUpstreamErrorResponseBody(upstreamErr)) {
+	if isOpenAIImagesMainModelError(upstreamErr.StatusCode, openAIImagesUpstreamErrorResponseBody(upstreamErr), requestedModel) {
 		if !responseWritten {
 			writeOpenAIImagesUpstreamErrorResponse(c, upstreamErr)
 		}

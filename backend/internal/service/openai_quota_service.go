@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/officialegress"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 )
 
@@ -220,19 +221,26 @@ func NewOpenAIQuotaService(
 // QueryUsage 获取 OpenAI OAuth 账号最新的限流和额度快照，并按管理端显式操作补查
 // reset-credit details。后台周期刷新不得调用本方法，因为它会产生第二次官方请求。
 func (s *OpenAIQuotaService) QueryUsage(ctx context.Context, accountID int64) (*OpenAIQuotaUsage, error) {
-	return s.queryUsage(ctx, accountID, true)
+	return s.queryUsage(ctx, accountID, adminaccess.RestrictedFromContext(ctx) == nil, false)
 }
 
 // QueryUsageOnly 只执行 GET /wham/usage。它是 1B 周期刷新的专用入口，成功时
 // 严格保证只产生一次官方请求，不会隐式查询 reset-credit details。
 func (s *OpenAIQuotaService) QueryUsageOnly(ctx context.Context, accountID int64) (*OpenAIQuotaUsage, error) {
-	return s.queryUsage(ctx, accountID, false)
+	return s.queryUsage(ctx, accountID, false, false)
+}
+
+// RefreshUsage 是管理员显式 POST 刷新。仅非受限管理员可处理确定的令牌撤销；
+// 普通读取、受限操作和后台查询不得经此路径更改账号状态。
+func (s *OpenAIQuotaService) RefreshUsage(ctx context.Context, accountID int64) (*OpenAIQuotaUsage, error) {
+	fullAdmin := adminaccess.RestrictedFromContext(ctx) == nil
+	return s.queryUsage(ctx, accountID, fullAdmin, fullAdmin)
 }
 
 func (s *OpenAIQuotaService) queryUsage(
 	ctx context.Context,
 	accountID int64,
-	includeResetCreditDetails bool,
+	includeResetCreditDetails, markRevoked bool,
 ) (*OpenAIQuotaUsage, error) {
 	accessToken, chatGPTAccountID, proxyURL, fedRAMP, err := s.prepareUpstreamCall(ctx, accountID)
 	if err != nil {
@@ -251,7 +259,8 @@ func (s *OpenAIQuotaService) queryUsage(
 		officialCodexBundleHolderContextKey{},
 		&officialCodexBundleHolder{httpAttemptBudget: officialCodexQuotaAttemptBudget(mode)},
 	)
-	agentIdentity := s.isAgentIdentityAccount(ctx, accountID)
+	owner := snapshotOAuthRefreshAccount(s.quotaCredentialAccount(ctx, accountID))
+	agentIdentity := owner.IsOpenAIAgentIdentity()
 
 	var payload OpenAIQuotaUsage
 	settingsQueried := false
@@ -320,6 +329,9 @@ func (s *OpenAIQuotaService) queryUsage(
 				slog.Warn("openai_quota_query_failed", "account_id", accountID, "status", status, "source", "auto_reset")
 				return nil, infraerrors.Newf(mapUpstreamStatus(status), "OPENAI_QUOTA_UPSTREAM_ERROR", "upstream returned %d", status)
 			}
+			if markRevoked && !agentIdentity && status == http.StatusUnauthorized && quotaTokenRevoked(responseBody) {
+				return nil, s.quotaTokenRevokedError(ctx, owner, accessToken)
+			}
 			body := truncate(s.redactQuotaErrorBody(ctx, accountID, string(responseBody)), 240)
 			slog.Warn("openai_quota_query_failed", "account_id", accountID, "status", status, "body", body)
 			return nil, infraerrors.Newf(
@@ -360,6 +372,55 @@ func (s *OpenAIQuotaService) queryUsage(
 	return &payload, nil
 }
 
+// 普通 401 可能只是令牌过期。截断前识别明确撤销，且不持久化上游响应。
+func quotaTokenRevoked(body []byte) bool {
+	switch extractUpstreamErrorCode(body) {
+	case "token_revoked", "token_invalidated":
+		return true
+	case "":
+		return strings.HasPrefix(strings.ToLower(strings.TrimSpace(extractUpstreamErrorMessage(body))), "encountered invalidated oauth token")
+	default:
+		return false
+	}
+}
+
+type openAIQuotaAuthErrorRepository interface {
+	SetOpenAIOAuthErrorIfCredentialsUnchanged(ctx context.Context, id int64, credentials map[string]any, proxyID *int64, message string) (bool, error)
+}
+
+func (s *OpenAIQuotaService) quotaTokenRevokedError(ctx context.Context, owner *Account, accessToken string) error {
+	const message = "Token revoked (401): OpenAI OAuth authorization is invalid. Please reauthorize this account."
+	upstreamErr := infraerrors.New(http.StatusUnauthorized, "OPENAI_QUOTA_UPSTREAM_ERROR", message)
+	// 缓存令牌可能已过时，写入时也须原子核对凭据，防止覆盖已完成的重新授权。
+	if owner == nil || !owner.IsOpenAIOAuth() || owner.Status != StatusActive ||
+		accessToken == "" || owner.GetOpenAIAccessToken() != accessToken {
+		return upstreamErr
+	}
+	repo, ok := s.accountRepo.(openAIQuotaAuthErrorRepository)
+	if !ok {
+		slog.Warn("openai_quota_conditional_error_update_unavailable", "account_id", owner.ID)
+		return upstreamErr
+	}
+	ctx, cancel := openAIAccountStateContext(ctx)
+	defer cancel()
+	applied, err := repo.SetOpenAIOAuthErrorIfCredentialsUnchanged(ctx, owner.ID, owner.Credentials, owner.ProxyID, message)
+	if err != nil {
+		slog.Warn("openai_quota_set_error_failed", "account_id", owner.ID, "error", err)
+		return upstreamErr
+	}
+	if !applied {
+		return upstreamErr
+	}
+	owner.Status = StatusError
+	owner.Schedulable = false
+	owner.ErrorMessage = message
+	if s.tokenProvider != nil {
+		s.tokenProvider.blockAccountScheduling(owner, "token_revoked")
+		s.tokenProvider.evictAccessToken(ctx, owner)
+	}
+	return upstreamErr.WithMetadata(map[string]string{"account_error_id": strconv.FormatInt(owner.ID, 10)})
+}
+
 // CacheResetCreditsSnapshot 在管理端显式刷新后保存完整的重置额度快照。
 // 快照写入被查询的账号行；对于 Spark 影子账号，这仍是影子行，因为缓存只服务于
 // 该行的展示，并不会赋予影子账号消费额度的能力。
@@ -374,6 +435,9 @@ func (s *OpenAIQuotaService) CacheResetCreditsSnapshot(ctx context.Context, acco
 // of reset-credit expiration details. A successful read with absent credits
 // replaces the previous balance with unknown, never with a fabricated zero.
 func (s *OpenAIQuotaService) CacheCreditsSnapshot(ctx context.Context, accountID int64, usage *OpenAIQuotaUsage) error {
+	if err := scopedAccountIDAccess(ctx, s.accountRepo, accountID, scopedAccountOperation(ctx, "openai.quota.read"), true); err != nil {
+		return err
+	}
 	if usage == nil {
 		return infraerrors.New(http.StatusBadGateway, "OPENAI_QUOTA_EMPTY_USAGE", "openai quota query returned an empty result")
 	}
@@ -387,6 +451,9 @@ func (s *OpenAIQuotaService) CacheCreditsSnapshot(ctx context.Context, accountID
 
 // CachePostResetSnapshot persists the credits and usage windows observed after a reset.
 func (s *OpenAIQuotaService) CachePostResetSnapshot(ctx context.Context, accountID int64, usage *OpenAIQuotaUsage) error {
+	if err := scopedAccountIDAccess(ctx, s.accountRepo, accountID, scopedAccountOperation(ctx, "openai.quota.reset"), true); err != nil {
+		return err
+	}
 	if usage == nil {
 		return s.cacheResetCreditsSnapshot(ctx, accountID, nil, nil)
 	}
@@ -404,6 +471,9 @@ func (s *OpenAIQuotaService) CachePostResetSnapshot(ctx context.Context, account
 }
 
 func (s *OpenAIQuotaService) cacheResetCreditsSnapshot(ctx context.Context, accountID int64, credits *OpenAIRateLimitResetCredits, updates map[string]any) error {
+	if err := scopedAccountIDAccess(ctx, s.accountRepo, accountID, scopedAccountOperation(ctx, "openai.quota.read"), true); err != nil {
+		return err
+	}
 	if credits == nil || (credits.AvailableCount > 0 && len(credits.Credits) == 0) {
 		return infraerrors.New(
 			http.StatusBadGateway,
@@ -470,6 +540,7 @@ func (s *OpenAIQuotaService) queryResetCreditDetails(ctx context.Context, access
 
 // ResetCredit 为指定 OpenAI 账号消费一个 rate_limit_reset_credit。
 // redeem_request_id 由服务端生成，用作上游幂等键。
+// 可明确识别即将最先到期的额度时定向消费，否则沿用上游选择。
 func (s *OpenAIQuotaService) ResetCredit(ctx context.Context, accountID int64) (*OpenAIQuotaResetResult, error) {
 	redeemRequestID, err := generateRedeemRequestID()
 	if err != nil {
@@ -490,6 +561,10 @@ func (s *OpenAIQuotaService) ResetCreditTargeted(ctx context.Context, accountID 
 }
 
 func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, creditID, redeemRequestID string, targeted bool) (*OpenAIQuotaResetResult, error) {
+	ctx = WithScopedAdminAccountOperation(ctx, "openai.quota.reset")
+	if err := scopedAccountIDAccess(ctx, s.accountRepo, accountID, "openai.quota.reset", false); err != nil {
+		return nil, err
+	}
 	// Shadow guard: resetting credits via a shadow account would silently
 	// operate on the parent's quota; that is surprising and unwanted. Callers
 	// must reset the parent account directly.
@@ -520,14 +595,24 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
 
 	callCtx, cancel := context.WithTimeout(ctx, openaiQuotaUpstreamTimeout)
 	defer cancel()
+	agentIdentity := s.quotaCredentialAccount(ctx, accountID).IsOpenAIAgentIdentity()
+	if !targeted {
+		// 查询重置额度明细与后续定向消费的请求头特征不同（消费可带 credit-id），
+		// 使用独立 invocation 避免后者触碰前者已冻结的 Persona attestation。
+		lookupCtx := context.WithValue(
+			callCtx,
+			officialCodexBundleHolderContextKey{},
+			&officialCodexBundleHolder{httpAttemptBudget: officialCodexQuotaAttemptBudget(mode)},
+		)
+		creditID = earliestOpenAIResetCreditID(s.queryResetCreditDetails(lookupCtx, accessToken, chatGPTAccountID, proxyURL, accountID))
+	}
 	callCtx = context.WithValue(
 		callCtx,
 		officialCodexBundleHolderContextKey{},
 		&officialCodexBundleHolder{httpAttemptBudget: officialCodexQuotaAttemptBudget(mode)},
 	)
-	agentIdentity := s.isAgentIdentityAccount(ctx, accountID)
 	requestBody := map[string]string{"redeem_request_id": redeemRequestID}
-	if targeted {
+	if creditID != "" {
 		requestBody["credit_id"] = creditID
 	}
 	body, err := json.Marshal(requestBody)
@@ -544,6 +629,16 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
 			return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_AUTH_FAILED", "failed to build upstream authentication: %v", headerErr)
 		}
 		if targeted {
+			// 准备凭据或重试期间设置可能变化；每次自动消费之前重新核对授权和账号状态。
+			account, err := s.accountRepo.GetByID(callCtx, accountID)
+			if err != nil {
+				return nil, fmt.Errorf("recheck automatic reset configuration: %w", err)
+			}
+			if account == nil || account.IsShadow() || !account.IsActive() || !account.Schedulable || !ResolveOpenAIAutoResetCreditConfig(account).Enabled {
+				return nil, infraerrors.Conflict("OPENAI_AUTO_RESET_DISABLED", "automatic credit reset is no longer enabled for this account")
+			}
+		}
+		if creditID != "" {
 			// credit-id 仅是严格编译器消费的结构化存在性事实，不会进入最终
 			// wire；真实卡 ID 只保留在受 Body 闭集约束的 credit_id 字段中。
 			headers.Set("credit-id", "present")
@@ -731,6 +826,9 @@ func (s *OpenAIQuotaService) prepareUpstreamCall(ctx context.Context, accountID 
 	if account == nil {
 		return "", "", "", false, infraerrors.New(http.StatusNotFound, "OPENAI_QUOTA_ACCOUNT_NOT_FOUND", "account not found")
 	}
+	if err := scopedAccountAccess(ctx, s.accountRepo, account, scopedAccountOperation(ctx, "openai.quota.read"), true); err != nil {
+		return "", "", "", false, err
+	}
 	if account.Platform != PlatformOpenAI {
 		return "", "", "", false, infraerrors.New(http.StatusBadRequest, "OPENAI_QUOTA_INVALID_PLATFORM", "account is not an OpenAI account")
 	}
@@ -747,6 +845,9 @@ func (s *OpenAIQuotaService) prepareUpstreamCall(ctx context.Context, accountID 
 			return "", "", "", false, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_SHADOW_RESOLVE_FAILED", "failed to resolve shadow account: %v", rerr)
 		}
 		account = resolved
+		if err := scopedAccountAccess(ctx, s.accountRepo, account, scopedAccountOperation(ctx, "openai.quota.read"), false); err != nil {
+			return "", "", "", false, err
+		}
 	}
 
 	chatGPTAccountID = strings.TrimSpace(account.GetCredential("chatgpt_account_id"))
@@ -799,11 +900,17 @@ func (s *OpenAIQuotaService) recoverAgentIdentityTask(ctx context.Context, accou
 	if err != nil || account == nil {
 		return fmt.Errorf("account is unavailable")
 	}
+	if scopeErr := scopedAccountAccess(ctx, s.accountRepo, account, scopedAccountOperation(ctx, "openai.quota.read"), true); scopeErr != nil {
+		return scopeErr
+	}
 	if account.IsShadow() {
 		account, err = resolveCredentialAccount(ctx, s.accountRepo, account)
 		if err != nil || account == nil {
 			return fmt.Errorf("credential account is unavailable")
 		}
+	}
+	if scopeErr := scopedAccountAccess(ctx, s.accountRepo, account, scopedAccountOperation(ctx, "openai.quota.read"), false); scopeErr != nil {
+		return scopeErr
 	}
 	if !account.IsOpenAIAgentIdentity() {
 		return nil
@@ -811,21 +918,19 @@ func (s *OpenAIQuotaService) recoverAgentIdentityTask(ctx context.Context, accou
 	return ensureAgentIdentityTaskForAccount(ctx, s.accountRepo, s.agentIdentityWS, &s.agentIdentityTaskMu, account, expectedTaskID)
 }
 
-func (s *OpenAIQuotaService) isAgentIdentityAccount(ctx context.Context, accountID int64) bool {
+func (s *OpenAIQuotaService) quotaCredentialAccount(ctx context.Context, accountID int64) *Account {
 	if s == nil || s.accountRepo == nil {
-		return false
+		return nil
 	}
 	account, err := s.accountRepo.GetByID(ctx, accountID)
 	if err != nil || account == nil {
-		return false
+		return nil
 	}
-	if account.IsShadow() {
-		account, err = resolveCredentialAccount(ctx, s.accountRepo, account)
-		if err != nil || account == nil {
-			return false
-		}
+	owner, err := resolveCredentialAccount(ctx, s.accountRepo, account)
+	if err != nil {
+		return nil
 	}
-	return account.IsOpenAIAgentIdentity()
+	return owner
 }
 
 // codexQuotaUsageHeaders 只为 GET /wham/usage 声明 Luna Reserve 条件。官方 TUI 读取
@@ -855,10 +960,19 @@ func (s *OpenAIQuotaService) buildCodexQuotaHeaders(
 		return nil, "", err
 	}
 	if s == nil || s.accountRepo == nil {
+		if adminaccess.RestrictedFromContext(ctx) != nil {
+			return nil, "", infraerrors.NotFound("SCOPED_ACCOUNT_NOT_FOUND", "账户不存在")
+		}
 		return headers, "", nil
 	}
 	account, err := s.accountRepo.GetByID(ctx, accountID)
+	if scopeErr := scopedAccountAccess(ctx, s.accountRepo, account, scopedAccountOperation(ctx, "openai.quota.read"), true); scopeErr != nil {
+		return nil, "", scopeErr
+	}
 	if err != nil || account == nil {
+		if adminaccess.RestrictedFromContext(ctx) != nil {
+			return nil, "", infraerrors.NotFound("SCOPED_ACCOUNT_NOT_FOUND", "账户不存在")
+		}
 		if strings.TrimSpace(accessToken) == "" {
 			return nil, "", fmt.Errorf("agent identity account credentials are unavailable")
 		}
@@ -867,6 +981,11 @@ func (s *OpenAIQuotaService) buildCodexQuotaHeaders(
 	if account.IsShadow() {
 		if resolved, resolveErr := resolveCredentialAccount(ctx, s.accountRepo, account); resolveErr == nil && resolved != nil {
 			account = resolved
+			if scopeErr := scopedAccountAccess(ctx, s.accountRepo, account, scopedAccountOperation(ctx, "openai.quota.read"), false); scopeErr != nil {
+				return nil, "", scopeErr
+			}
+		} else if adminaccess.RestrictedFromContext(ctx) != nil {
+			return nil, "", infraerrors.NotFound("SCOPED_ACCOUNT_NOT_FOUND", "账户不存在")
 		} else if strings.TrimSpace(accessToken) == "" {
 			return nil, "", fmt.Errorf("agent identity shadow credentials are unavailable")
 		}

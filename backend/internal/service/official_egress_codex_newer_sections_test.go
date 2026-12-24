@@ -202,6 +202,10 @@ func TestParseOpenAIImagesRequestKeepsFileIDReferencesInOrder(t *testing.T) {
 		_, err := parse(body)
 		require.EqualError(t, err, "images[].file_id must be a non-empty string", body)
 	}
+	for _, field := range []string{"image_url", "url"} {
+		_, err := parse(`{"model":"gpt-image-2","prompt":"edit","images":[{"file_id":"file-a","` + field + `":"data:image/png;base64,QUFB"}]}`)
+		require.EqualError(t, err, "images[].file_id must be an exclusive image reference")
+	}
 	_, err = parse(`{"model":"gpt-image-2","prompt":"edit","images":[{"file_id":"file-a"}],"mask":{"file_id":"file-m"}}`)
 	require.EqualError(t, err, "mask.file_id is not supported (use mask.image_url instead)", "mask 仍不接受 file_id")
 }

@@ -12,12 +12,22 @@ import (
 // Vite 会在 assets/ 下生成包含八位内容哈希的文件名，因此无需依赖反向代理也能安全使用长期不可变缓存。
 const staticAssetsCacheControl = "public, max-age=31536000, immutable"
 
+// missingAssetCacheControl 防止浏览器与 CDN 在蓝绿发布或进程切换期间缓存 assets/ 下的 404 响应。
+//
+//nolint:unused // 由 embed 构建标签下的 embed_on.go 引用，仅启用 unit 标签检查时无直接调用点。
+const missingAssetCacheControl = "no-store"
+
+// isEmbeddedAssetPath 判断清理后的 URL 路径是否位于 assets/ 目录下。
+func isEmbeddedAssetPath(cleanPath string) bool {
+	return strings.HasPrefix(strings.TrimPrefix(cleanPath, "/"), "assets/")
+}
+
 // isFingerprintedEmbeddedAssetPath 判断清理后的 URL 路径是否指向包含 Vite 默认八位构建哈希的资源。
 func isFingerprintedEmbeddedAssetPath(cleanPath string) bool {
-	cleanPath = strings.TrimPrefix(cleanPath, "/")
-	if !strings.HasPrefix(cleanPath, "assets/") {
+	if !isEmbeddedAssetPath(cleanPath) {
 		return false
 	}
+	cleanPath = strings.TrimPrefix(cleanPath, "/")
 
 	filename := path.Base(cleanPath)
 	extension := path.Ext(filename)

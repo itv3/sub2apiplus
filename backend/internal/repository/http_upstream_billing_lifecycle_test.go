@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/officialegress"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -85,7 +86,7 @@ func TestHTTPUpstreamForwardDrainsUsageAfterClientDisconnect(t *testing.T) {
 	cfg.Security.URLAllowlist.AllowPrivateHosts = true
 	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
 	cfg.Gateway.StreamKeepaliveInterval = 1
-	upstream := NewHTTPUpstream(cfg)
+	upstream := ProvideHTTPUpstream(cfg, officialegress.DefaultGuard())
 	usageRepo := &lifecycleUsageLogRepo{}
 	billingRepo := &lifecycleBillingRepo{}
 	svc := service.NewOpenAIGatewayService(
@@ -139,7 +140,7 @@ func TestHTTPUpstreamForwardDrainsUsageAfterClientDisconnect(t *testing.T) {
 	require.Equal(t, 17, usageRepo.logs[0].InputTokens)
 	require.Equal(t, 8, usageRepo.logs[0].OutputTokens)
 	require.Greater(t, usageRepo.logs[0].ActualCost, 0.0)
-	s, ok := upstream.(*httpUpstreamService)
+	s, ok := unwrapHTTPUpstreamService(upstream)
 	require.True(t, ok)
 	requireNoUpstreamInFlight(t, s)
 	for _, entry := range s.clients {

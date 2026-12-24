@@ -147,9 +147,38 @@ func readUpstreamMergeFrameworkTransition() (
 	return receipt, nil
 }
 
+type transitionSupersedesCacheKey struct {
+	path          string
+	priorDigest   string
+	currentDigest string
+}
+
+var upstreamMergeFrameworkTransitionSupersedesCache sync.Map
+
 // upstreamMergeFrameworkTransitionSupersedes 只接受前置变更集显式登记的
 // path／前序摘要／当前摘要三元组，历史收据仍保持不可变。
+// 在只读测试进程内按三元组缓存结果，先计算再写入以避免递归调用死锁。
 func upstreamMergeFrameworkTransitionSupersedes(
+	path string,
+	priorDigest string,
+	currentDigest string,
+) bool {
+	key := transitionSupersedesCacheKey{
+		path:          path,
+		priorDigest:   priorDigest,
+		currentDigest: currentDigest,
+	}
+	if cached, ok := upstreamMergeFrameworkTransitionSupersedesCache.Load(key); ok {
+		if result, typed := cached.(bool); typed {
+			return result
+		}
+	}
+	result := evaluateUpstreamMergeFrameworkTransitionSupersedes(path, priorDigest, currentDigest)
+	upstreamMergeFrameworkTransitionSupersedesCache.Store(key, result)
+	return result
+}
+
+func evaluateUpstreamMergeFrameworkTransitionSupersedes(
 	path string,
 	priorDigest string,
 	currentDigest string,

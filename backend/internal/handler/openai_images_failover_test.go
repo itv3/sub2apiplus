@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -100,6 +101,7 @@ func newOpenAIFailoverGatewayService(
 	accountRepo service.AccountRepository,
 	upstream service.HTTPUpstream,
 	cfg *config.Config,
+	channels ...*service.ChannelService,
 ) *service.OpenAIGatewayService {
 	t.Helper()
 	baseGuard := officialegress.DefaultGuard()
@@ -114,6 +116,10 @@ func newOpenAIFailoverGatewayService(
 		guard, upstream, cfg, nil,
 	)
 	require.NoError(t, err)
+	var channelService *service.ChannelService
+	if len(channels) != 0 {
+		channelService = channels[0]
+	}
 	return service.ProvideOpenAIGatewayService(
 		accountRepo,
 		nil,
@@ -134,12 +140,121 @@ func newOpenAIFailoverGatewayService(
 		nil,
 		nil,
 		nil,
-		nil,
+		channelService,
 		nil,
 		nil,
 		nil,
 		runtimeState,
 	)
+}
+
+func TestOpenAIGatewayHandlerImages_SelectsUsingChannelMappedModel(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const groupID = int64(3130)
+	const requested = "gpt-image-1"
+	const mapped = "gpt-image-2"
+	const upstreamModel = "gpt-image-2.5-flare"
+	cases := []struct {
+		name, source, priced, accountType string
+		allow                             bool
+	}{
+		{"映射且未启用限制", "", "", service.AccountTypeOAuth, true},
+		{"按原请求允许", service.BillingModelSourceRequested, requested, service.AccountTypeOAuth, true},
+		{"按原请求拒绝", service.BillingModelSourceRequested, mapped, service.AccountTypeOAuth, false},
+		{"按渠道第一跳允许", service.BillingModelSourceChannelMapped, mapped, service.AccountTypeOAuth, true},
+		{"按渠道第一跳拒绝", service.BillingModelSourceChannelMapped, upstreamModel, service.AccountTypeOAuth, false},
+		{"API_Key按上游允许", service.BillingModelSourceUpstream, upstreamModel, service.AccountTypeAPIKey, true},
+		{"API_Key按上游拒绝", service.BillingModelSourceUpstream, mapped, service.AccountTypeAPIKey, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			channels := service.NewChannelService(&poolAttemptFakeChannelRepo{
+				channels: []service.Channel{{ID: 1, Status: service.StatusActive, GroupIDs: []int64{groupID},
+					RestrictModels: tc.source != "", BillingModelSource: tc.source,
+					ModelPricing: []service.ChannelModelPricing{{Platform: service.PlatformOpenAI, Models: []string{tc.priced}}},
+					ModelMapping: map[string]map[string]string{service.PlatformOpenAI: {requested: mapped, mapped: upstreamModel}},
+				}},
+				platforms: map[int64]string{groupID: service.PlatformOpenAI},
+			}, nil, nil, nil, nil)
+			account := service.Account{
+				ID: 1, Platform: service.PlatformOpenAI, Type: tc.accountType, Status: service.StatusActive, Schedulable: true,
+				Credentials: map[string]any{"access_token": "fixture-token", "chatgpt_account_id": "fixture-account", "api_key": "fixture-key",
+					"model_mapping": map[string]any{mapped: upstreamModel}},
+			}
+			if tc.accountType == service.AccountTypeAPIKey {
+				account.Extra = map[string]any{"openai_passthrough": true}
+			}
+			upstream := &openAIImagesFailoverHTTPUpstream{}
+			cfg := &config.Config{RunMode: config.RunModeSimple}
+			gateway := newOpenAIFailoverGatewayService(t, openAIImagesFailoverAccountRepo{accounts: []service.Account{account}}, upstream, cfg, channels)
+			billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
+			t.Cleanup(billing.Stop)
+			handler := NewOpenAIGatewayHandler(gateway, service.NewConcurrencyService(nil), billing,
+				service.NewAPIKeyService(nil, nil, nil, nil, nil, nil, cfg), nil, nil, nil, nil, cfg)
+			recorder, c := serveOpenAIImagesSizeRoutingRequest(handler, groupID, `{"model":"gpt-image-1","prompt":"draw"}`)
+			if !tc.allow {
+				require.Empty(t, upstream.calls())
+				require.Empty(t, c.GetString(service.OpsUpstreamModelKey))
+				require.GreaterOrEqual(t, recorder.Code, http.StatusBadRequest)
+				return
+			}
+			// 固定上游桩返回失败；捕获证明合法账号经过了完整选号和原端点转发。
+			require.Equal(t, []int64{account.ID}, upstream.calls())
+			require.Equal(t, upstreamModel, c.GetString(service.OpsUpstreamModelKey))
+		})
+	}
+}
+
+func TestOpenAIGatewayHandlerImages_MaskUsesCompatibleAPIKey(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, withAPIKey := range []bool{false, true} {
+		name := "只有受管账号"
+		if withAPIKey {
+			name = "混合账号池"
+		}
+		t.Run(name, func(t *testing.T) {
+			accounts := []service.Account{{ID: 1, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Status: service.StatusActive, Schedulable: true,
+				Credentials: map[string]any{"access_token": "fixture-token", "chatgpt_account_id": "fixture-account"}}}
+			if withAPIKey {
+				accounts = append(accounts, service.Account{ID: 2, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Priority: 20,
+					Credentials: map[string]any{"api_key": "fixture-key"}})
+			}
+			var body bytes.Buffer
+			writer := multipart.NewWriter(&body)
+			require.NoError(t, writer.WriteField("model", "gpt-image-2"))
+			require.NoError(t, writer.WriteField("prompt", "edit"))
+			for _, field := range []string{"image", "mask"} {
+				part, err := writer.CreateFormFile(field, "fixture.png")
+				require.NoError(t, err)
+				_, err = part.Write([]byte("fixture-image"))
+				require.NoError(t, err)
+			}
+			require.NoError(t, writer.Close())
+			upstream := &openAIImagesFailoverHTTPUpstream{}
+			cfg := &config.Config{RunMode: config.RunModeSimple}
+			gateway := newOpenAIFailoverGatewayService(t, openAIImagesSizeRoutingAccountRepo{openAIImagesFailoverAccountRepo{accounts: accounts}}, upstream, cfg)
+			billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
+			t.Cleanup(billing.Stop)
+			handler := NewOpenAIGatewayHandler(gateway, service.NewConcurrencyService(nil), billing,
+				service.NewAPIKeyService(nil, nil, nil, nil, nil, nil, cfg), nil, nil, nil, nil, cfg)
+			groupID := int64(3155)
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/edits", &body)
+			c.Request.Header.Set("Content-Type", writer.FormDataContentType())
+			c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{
+				ID: 99, GroupID: &groupID, Group: &service.Group{ID: groupID, AllowImageGeneration: true}, User: &service.User{ID: 100},
+			})
+			c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: 100})
+			handler.Images(c)
+			if !withAPIKey {
+				require.Empty(t, upstream.calls())
+				require.GreaterOrEqual(t, rec.Code, http.StatusBadRequest)
+				return
+			}
+			require.Equal(t, []int64{2}, upstream.calls())
+		})
+	}
 }
 
 func TestOpenAIGatewayHandlerImages_ServerErrorFailsOverAndReturnsClearErrorWhenExhausted(t *testing.T) {

@@ -171,7 +171,7 @@ func compositeAccountBlockedUntilAfter(account *Account, until time.Time) bool {
 //   - DNS 解析失败（含解析超时）：问题在解析环节，不是上游没响应；账号层面已有更长的"永久性
 //     传输故障"处理；
 //   - 连接被拒、无路由、网络不可达及代理凭据被拒（classifyUpstreamTransportError 判为永久性）：
-//     上游或代理不可达，不是"超时"，而且永久性故障本身已写 10 分钟临时不可调度，更长，不能被缩短；
+//     上游或代理不可达，不是"超时"，由传输层按对应故障类别处理；
 //   - 本机暂存故障（IsRequestBodyStorageError）：与上游无关；
 //   - 其它没有超时语义的错误（TLS 证书错误、连接重置、EOF 等）。
 func compositeTransportTimeoutKind(ctx context.Context, err error) string {
@@ -190,8 +190,8 @@ func compositeTransportTimeoutKind(ctx context.Context, err error) string {
 	if errors.As(err, &dnsErr) {
 		return ""
 	}
-	// 连接被拒、无路由、代理凭据被拒等永久性故障另有 10 分钟处理。
-	if classifyUpstreamTransportError(err).Persistent {
+	// 连接被拒、无路由、代理凭据被拒等非超时故障由传输层分类处理。
+	if classifyUpstreamTransportError(err) != upstreamTransportTransient {
 		return ""
 	}
 	if errors.Is(err, context.DeadlineExceeded) {

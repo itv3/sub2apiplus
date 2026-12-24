@@ -185,7 +185,12 @@ func TestNormalizeCompactionTriggerInputOrderPrecheckMatchesLegacy(t *testing.T)
 			continue
 		}
 		require.Equal(t, legacyChanged, currentChanged, "%s：changed 标志必须一致", name)
-		require.Equal(t, string(legacy), string(current), "%s：输出必须逐字节一致", name)
+		if currentChanged {
+			// 快速路径采用原地替换 input 切片，保留未改动 item 的原始键序，按 JSON 语义等价核对。
+			require.JSONEq(t, string(legacy), string(current), "%s：重排后 JSON 语义必须一致", name)
+		} else {
+			require.Equal(t, string(legacy), string(current), "%s：未变更输出必须逐字节一致", name)
+		}
 	}
 }
 

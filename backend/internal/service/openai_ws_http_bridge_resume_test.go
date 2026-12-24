@@ -341,3 +341,8 @@ func TestOpenAIWSHTTPBridgeLaterTurn429RetriesCurrentTurnOnReplacementAccount(t 
 	}
 	require.Empty(t, upstream.requests[2].Header.Get(openAIWSTurnStateHeader))
 }
+
+// 暂缓上游新增测试 TestOpenAIWSHTTPBridgeDelegatedSessionCompactionDoesNotReplayOldWindowHistory：
+// 该测试依赖冻结文件 backend/internal/service/openai_ws_forwarder_ingress.go 中未合入的
+// frame 级 window_id 轮转与委托会话压缩重置逻辑（上游 998890b2d8 原 blob SHA：
+// 22e550fce4f414e882dc1a95ad0077ef90994c31），待后续 Codex 事实映射解冻/换版周期统一补齐。

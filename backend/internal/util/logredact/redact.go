@@ -121,8 +121,8 @@ func compileTextRedactPatterns(extraKeys []string) *textRedactPatterns {
 		reJSONLike: regexp.MustCompile(`(?i)("(?:` + keyAlt + `)"\s*:\s*")([^"]*)(")`),
 		// Query-like: access_token=...
 		reQueryLike: regexp.MustCompile(`(?i)\b((?:` + keyAlt + `))=([^&\s]+)`),
-		// Plain: access_token: ... / access_token = ...
-		rePlain: regexp.MustCompile(`(?i)\b((?:` + keyAlt + `))\b(\s*[:=]\s*)([^,\s]+)`),
+		// Plain: access_token: ... / access_token = ...（不吞掉 URL 查询串中的后续 &param）
+		rePlain: regexp.MustCompile(`(?i)\b((?:` + keyAlt + `))\b(\s*[:=]\s*)([^,&\s]+)`),
 	}
 }
 

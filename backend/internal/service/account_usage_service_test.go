@@ -206,6 +206,101 @@ func TestAccountUsageService_GetOpenAIUsage_DoesNotPromoteCodexExtraToRateLimit(
 	}
 }
 
+func TestAccountUsageService_GetOpenAIUsage_PreservesSnapshotObservationTime(t *testing.T) {
+	t.Parallel()
+	observedAt := time.Now().Add(-48 * time.Hour).UTC().Truncate(time.Second)
+	for _, stamp := range []string{observedAt.Format(time.RFC3339), "", "invalid"} {
+		t.Run(stamp, func(t *testing.T) {
+			account := &Account{
+				ID:       1,
+				Platform: PlatformOpenAI,
+				Type:     AccountTypeOAuth,
+				Extra: map[string]any{
+					"codex_5h_used_percent":  10.0,
+					"codex_7d_used_percent":  100.0,
+					"codex_usage_updated_at": stamp,
+				},
+			}
+			// Plus 中非 WSv2 的 OpenAI OAuth 账号同样会按 TTL 探测 WHAM；
+			// 这里预热 probe 冷却缓存，使本次读取走纯被动快照路径，验证原始观测时间不被覆盖。
+			cache := &UsageCache{}
+			cache.openAIProbeCache.Store(account.ID, time.Now())
+			usage, err := (&AccountUsageService{cache: cache}).getOpenAIUsage(context.Background(), account, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stamp == observedAt.Format(time.RFC3339) {
+				if usage.UpdatedAt == nil || !usage.UpdatedAt.Equal(observedAt) {
+					t.Fatalf("cached snapshot must keep its observation time %v, got %v", observedAt, usage.UpdatedAt)
+				}
+			} else if usage.UpdatedAt != nil {
+				t.Fatalf("unknown observation time must not become the request time: %v", usage.UpdatedAt)
+			}
+			if usage.Source != "passive" || usage.Error != "" {
+				t.Fatalf("snapshot read should be passive, not a failed refresh: %#v", usage)
+			}
+		})
+	}
+}
+
+func TestAccountUsageService_GetOpenAIUsage_RefreshFailureKeepsCachedDataAndReportsError(t *testing.T) {
+	t.Parallel()
+	observedAt := time.Now().Add(-24 * time.Hour).UTC().Truncate(time.Second)
+	for _, shadow := range []bool{false, true} {
+		account := &Account{
+			Platform: PlatformOpenAI,
+			Type:     AccountTypeOAuth,
+			Extra: map[string]any{
+				"codex_7d_used_percent":  100.0,
+				"codex_usage_updated_at": observedAt.Format(time.RFC3339),
+			},
+		}
+		if shadow {
+			parentID := int64(10)
+			account.ParentAccountID = &parentID
+			account.QuotaDimension = QuotaDimensionSpark
+		}
+		// Ordinary accounts have no token; shadow accounts have no quota service.
+		// Neither case may turn a failed query into a fresh, successful snapshot.
+		usage, err := (&AccountUsageService{}).getOpenAIUsage(context.Background(), account, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if usage.ErrorCode != "quota_refresh_failed" || usage.Error == "" {
+			t.Fatalf("refresh failure was hidden (shadow=%v): %#v", shadow, usage)
+		}
+		if usage.SevenDay == nil || usage.SevenDay.Utilization != 100 {
+			t.Fatalf("last known quota should remain available: %#v", usage.SevenDay)
+		}
+		if usage.UpdatedAt == nil || !usage.UpdatedAt.Equal(observedAt) || usage.Source != "passive" {
+			t.Fatalf("failed refresh must not advance snapshot freshness: %#v", usage)
+		}
+		if account.RateLimitResetAt != nil || account.Extra["codex_usage_updated_at"] != observedAt.Format(time.RFC3339) {
+			t.Fatal("failed refresh must not mutate the snapshot or scheduler state")
+		}
+	}
+}
+
+func TestAccountUsageService_GetOpenAIUsage_RefreshFailureWithoutSnapshot(t *testing.T) {
+	t.Parallel()
+	svc := &AccountUsageService{usageLogRepo: &usageBatchLogRepoStub{}}
+	usage, err := svc.getOpenAIUsage(context.Background(), &Account{
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if usage.ErrorCode != "quota_refresh_failed" || usage.UpdatedAt != nil {
+		t.Fatalf("missing upstream quota must remain unknown after failure: %#v", usage)
+	}
+	for name, window := range map[string]*UsageProgress{"5h": usage.FiveHour, "7d": usage.SevenDay} {
+		if window == nil || window.WindowStats == nil || !window.UtilizationUnknown {
+			t.Errorf("%s should keep local stats while marking quota unknown: %#v", name, window)
+		}
+	}
+}
+
 func TestBuildCodexUsageProgressFromExtra_ZerosExpiredWindow(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 3, 16, 12, 0, 0, 0, time.UTC)
@@ -258,4 +353,51 @@ func TestBuildCodexUsageProgressFromExtra_ZerosExpiredWindow(t *testing.T) {
 			t.Fatalf("expected Utilization=0 for expired 7d window, got %v", progress.Utilization)
 		}
 	})
+}
+
+type stubClaudeUsageFetcher struct {
+	lastOpts *ClaudeUsageFetchOptions
+}
+
+func (s *stubClaudeUsageFetcher) FetchUsage(context.Context, string, string) (*ClaudeUsageResponse, error) {
+	return &ClaudeUsageResponse{}, nil
+}
+
+func (s *stubClaudeUsageFetcher) FetchUsageWithOptions(_ context.Context, opts *ClaudeUsageFetchOptions) (*ClaudeUsageResponse, error) {
+	s.lastOpts = opts
+	return &ClaudeUsageResponse{}, nil
+}
+
+func TestFetchOAuthUsageRawSanitizesPoisonedThirdPartyFingerprint(t *testing.T) {
+	const desktop3pUA = "claude-cli/2.1.330 (external, claude-desktop-3p, agent-sdk/0.3.330)"
+	cache := &stubIdentityCache{fingerprint: &Fingerprint{
+		UserAgent: desktop3pUA,
+		ClientID:  "cid-1",
+		UpdatedAt: time.Now().Unix(),
+	}}
+	fetcher := &stubClaudeUsageFetcher{}
+	svc := &AccountUsageService{
+		usageFetcher:  fetcher,
+		identityCache: cache,
+	}
+	account := &Account{
+		ID:          1,
+		Platform:    PlatformAnthropic,
+		Type:        AccountTypeOAuth,
+		Credentials: map[string]any{"access_token": "tok"},
+	}
+
+	if _, err := svc.fetchOAuthUsageRaw(context.Background(), account); err != nil {
+		t.Fatalf("fetchOAuthUsageRaw failed: %v", err)
+	}
+	if fetcher.lastOpts == nil || fetcher.lastOpts.Fingerprint == nil {
+		t.Fatalf("expected fingerprint to be passed to usage fetcher")
+	}
+	const wantUA = "claude-cli/2.1.330 (external, cli)"
+	if fetcher.lastOpts.Fingerprint.UserAgent != wantUA {
+		t.Fatalf("got User-Agent %q, want %q", fetcher.lastOpts.Fingerprint.UserAgent, wantUA)
+	}
+	if cache.setCalls != 0 {
+		t.Fatalf("expected usage fetch not to write cache, got %d writes", cache.setCalls)
+	}
 }

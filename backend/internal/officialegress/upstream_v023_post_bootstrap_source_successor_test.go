@@ -212,24 +212,20 @@ func auditedSourceSuccessorReaches(path, priorDigest, currentDigest string) bool
 	return false
 }
 
-type auditedSourceSuccessorEdge struct {
-	path string
-	from string
-	to   string
-}
-
 var (
 	auditedSourceSuccessorEdgesOnce   sync.Once
-	auditedSourceSuccessorEdgesCached []auditedSourceSuccessorEdge
+	auditedSourceSuccessorEdgesCached map[string]map[string][]string
 )
 
-// loadAuditedSourceSuccessorEdges 只读取各收据中明确登记的 path/from/to 边。
+// loadAuditedSourceSuccessorEdges 只读取各收据中明确登记的 path/from/to 边，
+// 并在一次性初始化阶段建立 path -> from -> []to 邻接表，使查询保持 O(1)。
 // 这里故意不调用任何收据 loader：收据 loader 的完整校验本身会调用
 // auditedSourceSuccessorReaches，如果在 sync.Once 初始化期间再次调用 loader，
 // 就会形成不可恢复的递归等待。完整的 fail-close 校验仍由各收据自己的
 // read/validate 函数执行；本函数只负责在校验期间提供非递归的边集。
-func loadAuditedSourceSuccessorEdges() []auditedSourceSuccessorEdge {
+func loadAuditedSourceSuccessorEdges() map[string]map[string][]string {
 	auditedSourceSuccessorEdgesOnce.Do(func() {
+		auditedSourceSuccessorEdgesCached = make(map[string]map[string][]string)
 		edgeSet := make(map[string]struct{})
 		knownDigestsByPath := make(map[string]map[string]struct{})
 		worktreeSnapshots := make([]struct{ path, after string }, 0)
@@ -248,8 +244,13 @@ func loadAuditedSourceSuccessorEdges() []auditedSourceSuccessorEdge {
 			}
 			knownDigestsByPath[path][from] = struct{}{}
 			knownDigestsByPath[path][to] = struct{}{}
-			auditedSourceSuccessorEdgesCached = append(auditedSourceSuccessorEdgesCached,
-				auditedSourceSuccessorEdge{path: path, from: from, to: to})
+			if auditedSourceSuccessorEdgesCached[path] == nil {
+				auditedSourceSuccessorEdgesCached[path] = make(map[string][]string)
+			}
+			auditedSourceSuccessorEdgesCached[path][from] = append(
+				auditedSourceSuccessorEdgesCached[path][from],
+				to,
+			)
 		}
 
 		// 统一读取 maintenance 下所有带 successor/transition/ledger/receipt/terminal-state
@@ -353,13 +354,7 @@ func loadAuditedSourceSuccessorEdges() []auditedSourceSuccessorEdge {
 }
 
 func auditedSourceSuccessorNext(path, from string) []string {
-	var next []string
-	for _, edge := range loadAuditedSourceSuccessorEdges() {
-		if edge.path == path && edge.from == from {
-			next = append(next, edge.to)
-		}
-	}
-	return next
+	return loadAuditedSourceSuccessorEdges()[path][from]
 }
 
 func TestUpstreamV023PostBootstrapSourceSuccessorIsFrozen(t *testing.T) {

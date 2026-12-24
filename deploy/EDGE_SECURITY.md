@@ -11,8 +11,21 @@ Sub2API Plus 支持长时间运行的 SSE 和 WebSocket 请求。入口防护不
 - `gateway.text_max_body_size: 33554432`：将已知纯文本端点 `/embeddings` 和 `/alpha/search` 限制为 32 MiB。
 - H2C 默认每个连接最多 50 个并发流、2 MiB 连接上传窗口和 512 KiB 单流上传窗口。
 - 无效凭据滥用防护按可信客户端 IP 统计，IPv6 按 `/64` 聚合：60 秒内允许 120 次失败，超限后封锁 60 秒。该限制按实例生效；多实例的统一防护仍应由负载均衡器、CDN 或 WAF 完成。
+- `gateway.request_body_memory_budget_bytes` 是网关入口共享的请求体分配预算。未配置时取物理内存、cgroup 限额和 `GOMEMLIMIT` 中有效上限的最小值，再取四分之一，最低 1 GiB；显式值按原值使用，`0` 禁用此项预算。分段读取、合并、解压和 JSON 规范化中尚在使用的缓冲均计入预算；中间分配不再使用时释放额度，请求仍引用的最终正文一直计到处理函数返回。预算不足返回 503 和 `Retry-After`，单请求超限仍返回 413。这个预算不等同于进程总堆或 RSS 上限。
+- 压缩请求解压后上限为 64 MiB，超限拒绝而不截断；Zstd 每请求限制为 8 MiB 窗口和一个解码工作线程。
+- `gateway.request_body_read_timeout_seconds: 120` 限制一次停滞的正文读取；`gateway.downstream_write_timeout_seconds: 120` 限制一次写入或 flush。成功后清除对应截止时间，不限制 SSE 的总时长。
+- `gateway.max_line_size: 524288000` 维持 500 MiB 单行兼容上限；`sse_event_max_bytes: 0` 表示事件沿用该上限，`sse_event_max_lines: 4096` 还限制缺少分隔符的短行流。`sse_queue_max_bytes: 8388608` 约束排队字节，超过 8 MiB 的单个合法帧仍可单独占用队列；消费者当前帧、生产端扫描和分配缓冲需要另留余量。
+- 客户端断开后，上游流只会在有限窗口内继续等待晚到用量。常规流默认 180 秒，OpenAI 图像链默认 900 秒，心跳不会延长窗口；超时后只结算已收到的用量。关闭空闲超时不会取消断线后等待的安全上限。
 
 不要增加覆盖整个应用的单一请求信号量。一个合法 SSE 请求可能持续数十分钟，长期占用该信号量。连接数和未认证请求应在边缘控制；已认证用户和 API Key 的并发仍由应用负责。
+
+## 请求体预算与容量核对
+
+同时计算活跃流继续持有的正文和正在上传、解码或规范化的中间缓冲。比如 200 条长流每条持有 4 MiB，即约 800 MiB；32 条 Zstd 并发再占 256 MiB 窗口预算，尚未计入输入输出。旧部署若把示例中的 1 GiB 复制成显式配置，要采用自动预算须删除该固定项。分别观察 503、帧超限、垃圾回收后保留堆、队列和数据库等待，并为各类缓存和 SSE 帧单独留出余量。
+
+## 运行时监控
+
+摘要会话、Responses 延续绑定与 Anthropic 摘要绑定各有 16,384 项及 32 MiB 计账存储上限（每项另计 512 字节管理开销）。任一上限命中都会淘汰最旧使用项，TTL 不保证仍能续接。通知可在拥塞或退出时丢弃并计数，不能把已提交计费记录按通知策略丢弃。平台配额刷新器关闭时，镜像更新在用量任务内使用独立五秒数据库期限，失败需核对日志，不能当成已重试。默认同步溢出策略下，提交请求可能等待该次数据库更新。旧 Read 参数仍逐步校验增长的 JSON 前缀，分配量下降不等同于校验 CPU 下降。
 
 ## 可信客户端 IP
 
@@ -53,6 +66,7 @@ server {
     server_name api.example.com;
 
     client_header_timeout 10s;
+    client_body_timeout 150s;
     client_max_body_size 256m;
     large_client_header_buffers 4 16k;
     limit_conn sub2api_conn 40;
@@ -94,6 +108,8 @@ server {
     }
 }
 ```
+
+`client_body_timeout` 限制两次客户端正文读取之间的停顿，不限制上传总时长。反向代理可将其设得比 `gateway.request_body_read_timeout_seconds`（默认 120 秒）长，这样应用先超时并能返回结构化 408；若代理先超时，客户端可能只收到边缘错误。
 
 如果在 `http` 块启用了 Nginx gzip，必须从 `gzip_types` 排除
 `text/event-stream`，且不能为 Sub2API 使用 `gzip_types *`。上面的

@@ -232,7 +232,7 @@ func TestOpenAICodexProbeAndAdminTestPassTheCompilerOnBothReleaseSlots(t *testin
 		})
 
 		t.Run("admin/"+mode, func(t *testing.T) {
-			server := startCodexGateWireServer(t, nil)
+			server := startCodexGateWireServer(t, codexGateAdminTextSSEHandler)
 			gate := newCodexGateService(t, mode, server)
 			service := &AccountTestService{
 				httpUpstream: gate.upstream, officialEgress: gate.service.officialEgress, cfg: &config.Config{},
@@ -298,10 +298,26 @@ func (r *directBodyShadowRepo) GetByID(_ context.Context, id int64) (*Account, e
 // 影子账号（API-Key 形态、开启 Codex CLI mimic、借父账号的 OAuth 凭据）的管理员测试连接走官方出口：mimic 的 RewriteBody
 // 会把默认 instructions 补回正文，整理必须排在改写之后。两个槽位各发一次，较新画像槽位必须通过 Compiler，
 // 旧画像槽位仍带 instructions。
+// codexGateAdminTextSSEHandler 为管理员测试连接返回包含文本增量的 SSE 完成事件，
+// 满足上游对 Responses 连通性测试必须产生非空文本输出的要求。
+func codexGateAdminTextSSEHandler(request codexGateWireRequest) codexGateWireResponse {
+	if request.path != codexGateResponsesPath {
+		return codexGateDefaultResponse(request)
+	}
+	body := `data: {"type":"response.output_text.delta","delta":"ok"}` + "\n\n" +
+		`data: {"type":"response.completed","response":{"id":"resp_direct_admin","object":"response","model":"gpt-5.6-luna","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}}` + "\n\n" +
+		"data: [DONE]\n\n"
+	return codexGateWireResponse{
+		status: http.StatusOK,
+		header: http.Header{"Content-Type": []string{"text/event-stream"}},
+		body:   []byte(body),
+	}
+}
+
 func TestAdminTestOfShadowMimicAccountPassesTheCompilerOnBothReleaseSlots(t *testing.T) {
 	for mode, declares := range directBodyBothSlots(t) {
 		t.Run(mode, func(t *testing.T) {
-			server := startCodexGateWireServer(t, nil)
+			server := startCodexGateWireServer(t, codexGateAdminTextSSEHandler)
 			gate := newCodexGateService(t, mode, server)
 			parentID := gate.account.ID
 			shadow := &Account{

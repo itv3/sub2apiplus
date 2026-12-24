@@ -63,6 +63,8 @@ func (h *OpenAIGatewayHandler) Live(c *gin.Context) {
 		zap.Int64("api_key_id", apiKey.ID),
 		zap.Any("group_id", apiKey.GroupID),
 	)
+	// 当前 Live 服务不消费选号后审核回调，必须在选号前执行审核。
+	c.Set(immediateAccountModerationContextKey, true)
 	if decision := h.checkSecurityAudit(
 		c,
 		reqLog,

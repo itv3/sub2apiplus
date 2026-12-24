@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -230,9 +231,48 @@ func TestResetCreditShadowRejected(t *testing.T) {
 		"shadow ResetCredit 应映射为 409 Conflict 而非 500")
 }
 
+type quotaOptOutTokenCache struct {
+	*stubQuotaTokenCache
+	account *Account
+}
+
+func (c *quotaOptOutTokenCache) GetAccessToken(ctx context.Context, key string) (string, error) {
+	c.account.Extra[OpenAIAutoResetCreditEnabledExtraKey] = false
+	return c.stubQuotaTokenCache.GetAccessToken(ctx, key)
+}
+
+func TestAutoResetRechecksOptInBeforeConsumption(t *testing.T) {
+	account := &Account{
+		ID: 203, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true,
+		Credentials: map[string]any{"chatgpt_account_id": "account-targeted"},
+		Extra:       map[string]any{OpenAIAutoResetCreditEnabledExtraKey: true},
+	}
+	repo := &stubQuotaAccountRepo{accounts: map[int64]*Account{account.ID: account}}
+	tokens := &stubQuotaTokenCache{tokens: map[string]string{OpenAITokenCacheKey(account): "fake-token"}}
+	var posts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "application/json")
+		if r.Method == http.MethodPost {
+			posts.Add(1)
+		}
+		_, _ = w.Write([]byte(`{"code":"ok","windows_reset":1}`))
+	}))
+	defer srv.Close()
+	// 在 token 准备阶段撤销自动消费授权，再验证网络写入前会重查授权。
+	disablingTokens := &quotaOptOutTokenCache{stubQuotaTokenCache: tokens, account: account}
+	svc := NewOpenAIQuotaService(repo, nil, NewOpenAITokenProvider(repo, disablingTokens, nil), newQuotaRedirectingUpstream(srv), nil)
+	_, err := svc.ResetCreditTargeted(withOpenAIAutoResetContext(t.Context()), account.ID, "credit-123", "redeem-456")
+	require.Zero(t, posts.Load())
+	require.Error(t, err)
+	_, err = svc.ResetCredit(t.Context(), account.ID)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, posts.Load(), "explicit manual redemption remains available")
+}
+
 func TestResetCreditTargetedSendsStableCreditAndRedeemIDs(t *testing.T) {
 	account := &Account{
-		ID: 203, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+		ID: 203, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true,
+		Extra:       map[string]any{OpenAIAutoResetCreditEnabledExtraKey: true},
 		Credentials: map[string]any{"chatgpt_account_id": "account-targeted"},
 	}
 	repo := &stubQuotaAccountRepo{accounts: map[int64]*Account{account.ID: account}}
@@ -283,6 +323,10 @@ func TestResetCreditAgentIdentityUsesAssertionAndRecoversInvalidTaskOnce(t *test
 		if strings.Contains(r.URL.Path, "/task/register") {
 			registerCalls++
 			_, _ = w.Write([]byte(`{"task_id":"task-reset-new"}`))
+			return
+		}
+		if r.URL.Path == "/backend-api/wham/rate-limit-reset-credits" {
+			http.NotFound(w, r) // no credit details: the reset stays untargeted
 			return
 		}
 		resetCalls++
@@ -344,6 +388,10 @@ func TestResetCreditAgentIdentityReusesConcurrentlyRecoveredTask(t *testing.T) {
 		if strings.Contains(r.URL.Path, "/task/register") {
 			registerCalls++
 			_, _ = w.Write([]byte(`{"task_id":"task-reset-unexpected"}`))
+			return
+		}
+		if r.URL.Path == "/backend-api/wham/rate-limit-reset-credits" {
+			http.NotFound(w, r) // no credit details: the reset stays untargeted
 			return
 		}
 		resetCalls++
@@ -873,6 +921,11 @@ func TestCodexWhamRequestsUseClosedBackendClientProfile(t *testing.T) {
 			target:     "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits",
 			endpointID: officialCodexEndpointWhamResetCredits,
 		},
+		// ResetCredit 在消费前先查询可消耗重置额度明细，再定向消费最早到期的卡。
+		whamExpectation{
+			target:     "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits",
+			endpointID: officialCodexEndpointWhamResetCredits,
+		},
 		whamExpectation{
 			target:     "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume",
 			endpointID: officialCodexEndpointWhamConsumeResetCredit, extraHeaders: []string{"content-type"},
@@ -942,9 +995,9 @@ func TestCodexWhamRequestsUseClosedBackendClientProfile(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(
 		t,
-		uint64(2),
+		uint64(3),
 		processRuntime.BundleResolver.ResolveCount(),
-		"QueryUsage 的两个 WHAM endpoint 必须共用一次解析；独立 ResetCredit 再解析一次",
+		"QueryUsage 的多个 WHAM endpoint 必须共用一次解析；独立 ResetCredit 的明细查询与定向消费各解析一次",
 	)
 
 	consumeIndex := len(expected) - 1

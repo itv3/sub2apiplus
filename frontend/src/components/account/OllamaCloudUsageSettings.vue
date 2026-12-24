@@ -276,6 +276,7 @@ const modelSummary = computed(() => snapshot.value?.data?.models?.map(model => {
 // 旧版页面（有 5 小时 / 7 天窗口）或新版窗口都没读到时，保持原来的两行（读不到显示 -）；
 // 新版页面只有免费额度或月度额度时不再显示这两行。
 const showLegacyWindows = computed(() => {
+  if (state.value?.mode === 'ollama_credits') return false
   const data = snapshot.value?.data
   return !!(data?.five_hour || data?.seven_day) || !(data?.free_usage || data?.monthly)
 })
